@@ -127,7 +127,8 @@ function serializeUser(u) {
 }
 
 function createDatabase(customPath = null) {
-    const dbPath = customPath || process.env.DB_PATH || (process.env.PERSIST_STATE === 'false' ? ':memory:' : path.join(__dirname, 'data', 'velourcare.sqlite'));
+    const baseDataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(__dirname, 'data');
+    const dbPath = customPath || process.env.DB_PATH || (process.env.PERSIST_STATE === 'false' ? ':memory:' : path.join(baseDataDir, 'velourcare.sqlite'));
     if (dbPath !== ':memory:') {
         fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }

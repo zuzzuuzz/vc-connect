@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: vc-connect-portal
+    runtime: docker
+    plan: starter
+    healthCheckPath: /api/health
+    disk:
+      name: vc-data
+      mountPath: /data
+      sizeGB: 10
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 8000
+      - key: DATA_DIR
+        value: /data
+      - key: TRUST_CLOUDFLARE
+        value: "true"
+      - key: SEED_DEFAULT_PASSWORD
+        generateValue: true
+      - key: BACKUP_ENCRYPTION_KEY
+        generateValue: true
+      - key: PUBLIC_HOST
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false

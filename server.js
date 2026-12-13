@@ -19,6 +19,18 @@ const {
 
 const app = express();
 app.disable('x-powered-by');
+if (process.env.TRUST_PROXY !== undefined) {
+    const tp = process.env.TRUST_PROXY;
+    app.set('trust proxy', tp === 'true' ? 1 : (tp === 'false' ? false : (Number(tp) || tp)));
+} else if (process.env.NODE_ENV === 'production') {
+    app.set('trust proxy', 1);
+}
+function getClientIp(req) {
+    if (process.env.TRUST_CLOUDFLARE === 'true' && typeof req.headers['cf-connecting-ip'] === 'string' && req.headers['cf-connecting-ip'].trim()) {
+        return req.headers['cf-connecting-ip'].trim();
+    }
+    return req.ip || '127.0.0.1';
+}
 const PORT = Number(process.env.PORT) || 8000;
 const db = createDatabase();
 
@@ -199,7 +211,9 @@ function calculateInvoiceTotalsServerSide(rawItems, discountPercent = 0, taxRate
 // ==========================================
 // FILE STORAGE, EXTENSION & MAGIC BYTE VALIDATION
 // ==========================================
-const uploadDir = path.join(__dirname, 'uploads');
+const uploadDir = process.env.UPLOAD_DIR
+    ? path.resolve(process.env.UPLOAD_DIR)
+    : (process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR, 'uploads') : path.join(__dirname, 'uploads'));
 const publicPath = path.join(__dirname, 'public');
 const publicUploads = path.join(publicPath, 'uploads');
 const publicAssets = path.join(publicPath, 'assets');
@@ -338,11 +352,13 @@ const upload = multer({
 // ==========================================
 app.use(compression());
 
+const cleanPublicHost = process.env.PUBLIC_HOST ? process.env.PUBLIC_HOST.replace(/^https?:\/\//i, '').replace(/\/+$/, '').trim() : '';
 const ALLOWED_ORIGINS = new Set([
     `http://localhost:${PORT}`,
     `http://127.0.0.1:${PORT}`,
     'http://localhost:8000',
     'http://127.0.0.1:8000',
+    ...(cleanPublicHost ? [`https://${cleanPublicHost}`] : []),
     ...(process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',').map(s => s.trim()).filter(Boolean) : [])
 ]);
 
@@ -360,8 +376,8 @@ app.use((req, res, next) => {
         "default-src 'self'; base-uri 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'self'; script-src 'self' https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' blob: ws: wss:;"
     );
 
-    if (process.env.NODE_ENV === 'production' && process.env.PUBLIC_HOST && req.headers['x-forwarded-proto'] && req.headers['x-forwarded-proto'] !== 'https') {
-        return res.redirect(301, `https://${process.env.PUBLIC_HOST}${req.url}`);
+    if (process.env.NODE_ENV === 'production' && cleanPublicHost && req.headers['x-forwarded-proto'] && req.headers['x-forwarded-proto'] !== 'https') {
+        return res.redirect(301, `https://${cleanPublicHost}${req.url}`);
     }
 
     if (req.path.startsWith('/api/') || req.path.startsWith('/sanctum/') || req.path.startsWith('/uploads/') || req.path.startsWith('/simulation')) {
@@ -415,7 +431,7 @@ function checkRateLimit(key, limit) {
 app.use('/api', (req, res, next) => {
     const isSensitiveAuth = req.path === '/auth/login' || req.path === '/auth/forgot-password' || req.path === '/auth/reset-password' || req.path === '/auth/accept-invitation' || req.path.startsWith('/auth/portal/');
     const limit = isSensitiveAuth ? RATE_LIMIT_AUTH_MAX : RATE_LIMIT_MAX;
-    const key = `${req.ip}:${isSensitiveAuth ? 'auth' : 'api'}`;
+    const key = `${getClientIp(req)}:${isSensitiveAuth ? 'auth' : 'api'}`;
     if (!checkRateLimit(key, limit)) {
         return res.status(429).json({ success: false, message: 'Too many requests. Please slow down and try again shortly.' });
     }
@@ -4744,7 +4760,8 @@ app.post('/api/admin/backups/create', requirePermission('manage_users_roles', 'F
 
 app.post('/api/admin/backups/restore', requirePermission('manage_users_roles', 'Forbidden: Super Administrator access required.'), (req, res) => {
     const { restoreBackup } = require('./scripts/restore.js');
-    const backupsDir = path.join(__dirname, 'backups');
+    const { resolveBackupsDir } = require('./scripts/backup.js');
+    const backupsDir = resolveBackupsDir();
     const files = fs.existsSync(backupsDir) ? fs.readdirSync(backupsDir).filter(f => f.endsWith('.json')).sort().reverse() : [];
     if (files.length === 0) return res.status(400).json({ message: 'No backup archives available to restore.' });
     const result = restoreBackup(path.join(backupsDir, files[0]), db);
@@ -4992,10 +5009,27 @@ app.use((err, req, res, next) => {
     });
 });
 
-app.listen(PORT, () => {
+const HOST = process.env.HOST || '0.0.0.0';
+const server = app.listen(PORT, HOST, () => {
     console.log('=======================================================');
     console.log('  VC CONNECT PORTAL IS RUNNING (SQLite Hardened Mode)  ');
-    console.log(`  Local URL:  http://localhost:${PORT}                 `);
+    console.log(`  Listen:     http://${HOST}:${PORT}                   `);
     console.log(`  Database:   ${db.dbPath}                             `);
+    console.log(`  Uploads:    ${uploadDir}                             `);
     console.log('=======================================================');
 });
+
+function gracefulShutdown(signal) {
+    console.log(`[${signal}] Shutting down gracefully and checkpointing SQLite WAL...`);
+    const forceTimer = setTimeout(() => process.exit(0), 5000);
+    forceTimer.unref();
+    server.close(() => {
+        try {
+            db.sqlite.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+            db.sqlite.close();
+        } catch (e) {}
+        process.exit(0);
+    });
+}
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));

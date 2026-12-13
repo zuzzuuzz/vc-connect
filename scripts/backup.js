@@ -7,9 +7,20 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-const backupsDir = path.join(__dirname, '..', 'backups');
-if (!fs.existsSync(backupsDir)) {
-    fs.mkdirSync(backupsDir, { recursive: true });
+function resolveBackupsDir() {
+    const dir = process.env.BACKUP_DIR
+        ? path.resolve(process.env.BACKUP_DIR)
+        : (process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR, 'backups') : path.join(__dirname, '..', 'backups'));
+    if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+    }
+    return dir;
+}
+
+function resolveUploadsDir() {
+    return process.env.UPLOAD_DIR
+        ? path.resolve(process.env.UPLOAD_DIR)
+        : (process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR, 'uploads') : path.join(__dirname, '..', 'uploads'));
 }
 
 function sanitizeDatabasePayload(payload) {
@@ -42,12 +53,13 @@ function encryptPayload(obj, secretKey) {
 
 function createBackup(customPayload = null, portalConfigOverride = null) {
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const backupsDir = resolveBackupsDir();
     const backupFileName = `velourcare-backup-${timestamp}.json`;
     const backupFilePath = path.join(backupsDir, backupFileName);
     const tmpPath = backupFilePath + '.tmp';
 
     const configPath = path.join(__dirname, '..', 'data', 'portal_config.json');
-    const uploadsPath = path.join(__dirname, '..', 'uploads');
+    const uploadsPath = resolveUploadsDir();
 
     let portalConfig = portalConfigOverride || {};
     if (!portalConfigOverride && fs.existsSync(configPath)) {
@@ -110,4 +122,4 @@ if (require.main === module) {
     console.log(JSON.stringify(res, null, 2));
 }
 
-module.exports = { createBackup };
+module.exports = { createBackup, resolveBackupsDir };

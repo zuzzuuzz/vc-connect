@@ -1,0 +1,16 @@
+node_modules/
+.git/
+data/velourcare.sqlite*
+data/portal_state.json
+data/audit_logs.*
+data/*.tmp
+uploads/*
+!uploads/.gitkeep
+backups/*.json
+!backups/.gitkeep
+.env
+.env.*
+!.env.production.example
+*.log
+*.bak
+tests/

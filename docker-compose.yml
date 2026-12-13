@@ -1,0 +1,39 @@
+services:
+  vc-connect:
+    build: .
+    container_name: vc-connect-portal
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      NODE_ENV: production
+      PORT: 8000
+      HOST: 0.0.0.0
+      DATA_DIR: /data
+      TRUST_CLOUDFLARE: "true"
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - vc_data:/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: vc-connect-tunnel
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN}
+    depends_on:
+      vc-connect:
+        condition: service_healthy
+
+volumes:
+  vc_data:
