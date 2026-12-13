@@ -1,11 +1,12 @@
 const http = require('http');
+const TEST_PORT = Number(process.env.TEST_PORT) || 8000;
 
 function req(path, method = 'GET', headers = {}, body = null) {
     return new Promise((resolve) => {
         const payload = body ? JSON.stringify(body) : null;
         const options = {
             hostname: 'localhost',
-            port: 8000,
+            port: TEST_PORT,
             path: path,
             method: method,
             headers: {

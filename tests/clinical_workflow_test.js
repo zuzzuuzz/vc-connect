@@ -1,4 +1,5 @@
 const http = require('http');
+const TEST_PORT = Number(process.env.TEST_PORT) || 8000;
 
 let authToken = null;
 
@@ -7,7 +8,7 @@ function apiRequest(path, method = 'GET', body = null) {
         const payload = body ? JSON.stringify(body) : null;
         const req = http.request({
             hostname: 'localhost',
-            port: 8000,
+            port: TEST_PORT,
             path: path,
             method: method,
             headers: {
@@ -50,9 +51,24 @@ async function run() {
     const initialInvoiceCount = (initialInvoicesRes.data && initialInvoicesRes.data.data) ? initialInvoicesRes.data.data.length : 0;
     console.log(`Initial invoice count: ${initialInvoiceCount}`);
 
-    // 1. Approve Treatment Plan
+    // 1. Reject / Request Revision on Pending Treatment Plan
+    const rejectRes = await apiRequest('/api/cases/1/treatment-plans/1/reject', 'POST', {
+        notes: "Lower anterior crowding needs additional 0.3mm IPR on tooth 31."
+    });
+    console.log(`1. POST /api/cases/1/treatment-plans/1/reject: Status ${rejectRes.status}`);
+    const caseAfterReject = await apiRequest('/api/cases/1');
+    const caseStatusAfterReject = caseAfterReject.data && caseAfterReject.data.data && caseAfterReject.data.data.status && caseAfterReject.data.data.status.value;
+    console.log(`   Case 1 status after reject: ${caseStatusAfterReject}`);
+    if (rejectRes.status !== 200 || caseStatusAfterReject !== 'needs-revision') {
+        console.error(`   ❌ Expected status 200 and case status 'needs-revision', got: ${rejectRes.status} / '${caseStatusAfterReject}'`);
+        failed++;
+    } else {
+        console.log('   ✅ PASS (Case status transitioned to needs-revision)');
+    }
+
+    // 2. Approve Revised Treatment Plan
     const approveRes = await apiRequest('/api/cases/1/treatment-plans/1/approve', 'POST', {});
-    console.log(`1. POST /api/cases/1/treatment-plans/1/approve: Status ${approveRes.status}`);
+    console.log(`2. POST /api/cases/1/treatment-plans/1/approve: Status ${approveRes.status}`);
     
     // Check Case Status after approval
     const caseAfterApprove = await apiRequest('/api/cases/1');
@@ -76,19 +92,18 @@ async function run() {
         console.log('   ✅ PASS (Itemized invoice generated upon plan approval)');
     }
 
-    // 2. Reject / Request Revision on Treatment Plan
-    const rejectRes = await apiRequest('/api/cases/1/treatment-plans/1/reject', 'POST', {
-        notes: "Lower anterior crowding needs additional 0.3mm IPR on tooth 31."
+    // 2b. Verify post-approval reject is blocked (409)
+    const postApproveReject = await apiRequest('/api/cases/1/treatment-plans/1/reject', 'POST', {
+        notes: "Attempt to revert approved plan"
     });
-    console.log(`2. POST /api/cases/1/treatment-plans/1/reject: Status ${rejectRes.status}`);
-    const caseAfterReject = await apiRequest('/api/cases/1');
-    const caseStatusAfterReject = caseAfterReject.data && caseAfterReject.data.data && caseAfterReject.data.data.status && caseAfterReject.data.data.status.value;
-    console.log(`   Case 1 status after reject: ${caseStatusAfterReject}`);
-    if (caseStatusAfterReject !== 'needs-revision') {
-        console.error(`   ❌ Expected case status 'needs-revision', got: '${caseStatusAfterReject}'`);
+    const caseAfterBlockedReject = await apiRequest('/api/cases/1');
+    const statusAfterBlockedReject = caseAfterBlockedReject.data?.data?.status?.value;
+    console.log(`2b. Post-approval reject blocked: Status ${postApproveReject.status}, Case status ${statusAfterBlockedReject}`);
+    if (postApproveReject.status !== 409 || statusAfterBlockedReject !== 'plan-approved') {
+        console.error(`   ❌ Expected 409 and 'plan-approved', got: ${postApproveReject.status} / '${statusAfterBlockedReject}'`);
         failed++;
     } else {
-        console.log('   ✅ PASS (Case status transitioned to needs-revision)');
+        console.log('   ✅ PASS (Approved plan protected against post-invoice rejection)');
     }
 
     // 3. Dispatch Next Shipment Batch

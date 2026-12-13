@@ -36,7 +36,7 @@ function restoreBackup(backupFilePath, dbInstance = null) {
         database = decrypted.database || {};
     }
 
-    if (process.env.PERSIST_STATE !== 'false' && (!dbInstance || dbInstance.dbPath !== ':memory:') && backupData.portalConfig && typeof backupData.portalConfig === 'object') {
+    if (process.env.PERSIST_STATE !== 'false' && !process.env.DB_PATH && (!dbInstance || dbInstance.dbPath !== ':memory:') && backupData.portalConfig && typeof backupData.portalConfig === 'object') {
         const configPath = path.join(__dirname, '..', 'data', 'portal_config.json');
         const tmpPath = configPath + '.tmp';
         fs.writeFileSync(tmpPath, JSON.stringify(backupData.portalConfig, null, 2), 'utf8');

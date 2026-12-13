@@ -1,4 +1,5 @@
 const http = require('http');
+const PORT = Number(process.env.TEST_PORT) || 8000;
 
 function request(options, data) {
     return new Promise((resolve, reject) => {
@@ -22,7 +23,7 @@ function request(options, data) {
 async function login(username, password) {
     const res = await request({
         hostname: 'localhost',
-        port: 8000,
+        port: PORT,
         path: '/api/auth/login',
         method: 'POST',
         headers: { 'Content-Type': 'application/json' }
@@ -43,7 +44,7 @@ async function runTests() {
     console.log("\n--- TEST 1: Clinic A Head Doctor (sees all Clinic A cases) ---");
     let res = await request({
         hostname: 'localhost',
-        port: 8000,
+        port: PORT,
         path: '/api/cases',
         method: 'GET',
         headers: { 'Authorization': `Bearer ${tokenWright}` }
@@ -69,7 +70,7 @@ async function runTests() {
     console.log("\n--- TEST 3: Status Filter (Review Treatment Plan) ---");
     res = await request({
         hostname: 'localhost',
-        port: 8000,
+        port: PORT,
         path: '/api/cases?filters[status]=review-treatment-plan',
         method: 'GET',
         headers: { 'Authorization': `Bearer ${tokenWright}` }
@@ -86,7 +87,7 @@ async function runTests() {
     console.log("\n--- TEST 4: Search All Filter (search[all]=fatima) ---");
     res = await request({
         hostname: 'localhost',
-        port: 8000,
+        port: PORT,
         path: '/api/cases?search[all]=fatima',
         method: 'GET',
         headers: { 'Authorization': `Bearer ${tokenWright}` }
@@ -100,7 +101,7 @@ async function runTests() {
     console.log("\n--- TEST 5: Search Specific Patient Name (search[patient_name]=marcus) ---");
     res = await request({
         hostname: 'localhost',
-        port: 8000,
+        port: PORT,
         path: '/api/cases?search[patient_name]=marcus',
         method: 'GET',
         headers: { 'Authorization': `Bearer ${tokenWright}` }
@@ -114,7 +115,7 @@ async function runTests() {
     console.log("\n--- TEST 6: Category Filter (filters[category]=Refinements) ---");
     res = await request({
         hostname: 'localhost',
-        port: 8000,
+        port: PORT,
         path: '/api/cases?filters[category]=Refinements',
         method: 'GET',
         headers: { 'Authorization': `Bearer ${tokenWright}` }
@@ -128,7 +129,7 @@ async function runTests() {
     console.log("\n--- TEST 7: Sorting by Patient Name DESC ---");
     res = await request({
         hostname: 'localhost',
-        port: 8000,
+        port: PORT,
         path: '/api/cases?sort[field]=patient_name&sort[direction]=desc',
         method: 'GET',
         headers: { 'Authorization': `Bearer ${tokenWright}` }
@@ -144,7 +145,7 @@ async function runTests() {
     console.log("\n--- TEST 8: Personal Scoping via User Profile (Dr. Emily Watson, see_only_own_uploads: true) ---");
     res = await request({
         hostname: 'localhost',
-        port: 8000,
+        port: PORT,
         path: '/api/cases',
         method: 'GET',
         headers: { 'Authorization': `Bearer ${tokenWatson}` }
@@ -160,7 +161,7 @@ async function runTests() {
     console.log("\n--- TEST 9: IDOR protection for personal uploads (Dr. Watson trying to view Dr. Wright's case /api/cases/1) ---");
     res = await request({
         hostname: 'localhost',
-        port: 8000,
+        port: PORT,
         path: '/api/cases/1',
         method: 'GET',
         headers: { 'Authorization': `Bearer ${tokenWatson}` }
@@ -174,7 +175,7 @@ async function runTests() {
     console.log("\n--- TEST 10: On-demand 'My Cases Only' filter (Dr. Wright with filters[my_cases_only]=true) ---");
     res = await request({
         hostname: 'localhost',
-        port: 8000,
+        port: PORT,
         path: '/api/cases?filters[my_cases_only]=true',
         method: 'GET',
         headers: { 'Authorization': `Bearer ${tokenWright}` }
@@ -191,7 +192,7 @@ async function runTests() {
     console.log("\n--- TEST 11: Case Creation stamps uploader info ---");
     res = await request({
         hostname: 'localhost',
-        port: 8000,
+        port: PORT,
         path: '/api/cases/store-in-pipeline',
         method: 'POST',
         headers: {

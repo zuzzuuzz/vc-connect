@@ -1,6 +1,6 @@
 const puppeteer = require('puppeteer-core');
 
-const BASE_URL = 'http://localhost:8000';
+const BASE_URL = process.env.BASE_URL || `http://localhost:${Number(process.env.TEST_PORT) || 8000}`;
 const CHROME_PATH = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
 const ADMIN_PASS = process.env.SEED_DEFAULT_PASSWORD || 'VelourSecure2026!#';
 

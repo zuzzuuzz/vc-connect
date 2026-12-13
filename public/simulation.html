@@ -5,8 +5,18 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>VelourCare 3D Aligner Simulation</title>
     <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png">
-    <!-- Remixicon & Fonts -->
-    <link rel="stylesheet" href="/assets/index-G8lhJxba.css">
+    <!-- Minimal Remixicon font for 3D viewer icons -->
+    <style>
+        @font-face {
+            font-family: remixicon;
+            src: url(/assets/remixicon-DrAJSjvU.woff2) format("woff2");
+            font-display: swap;
+        }
+        [class^="ri-"], [class*=" ri-"] { font-family: remixicon !important; font-style: normal; -webkit-font-smoothing: antialiased; }
+        .ri-arrow-left-line::before { content: "\ea60"; }
+        .ri-shield-check-line::before { content: "\f100"; }
+        .ri-information-line::before { content: "\ee59"; }
+    </style>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js" defer></script>
     <script src="/assets/vc-simulation.js" defer></script>
     <style>

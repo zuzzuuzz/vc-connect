@@ -44,7 +44,8 @@
             --vz-body-color: #3a4249 !important;
             --vz-body-color-rgb: 58, 66, 73 !important;
             --vz-heading-color: #1e252b !important;
-            --vz-text-muted: #61686e !important;
+            --vz-text-muted: #555c63 !important;
+            --vz-secondary-color: #555c63 !important;
 
             /* Signature VelourCare Gold */
             --vz-primary: #b89b69 !important;
@@ -131,10 +132,10 @@
         }
 
         /* Buttons & Actions */
-        .btn-primary, .btn-primary:active, .btn-primary:focus {
+        .btn-primary, .btn-primary:active, .btn-primary:focus, .page-item.active .page-link {
             background-color: #b89b69 !important;
-            border-color: #b89b69 !important;
-            color: #ffffff !important;
+            border-color: #9a7c4d !important;
+            color: #1e252b !important;
             box-shadow: 0 2px 8px rgba(184, 155, 105, 0.28) !important;
             font-weight: 600 !important;
             border-radius: 6px !important;
@@ -145,13 +146,21 @@
             color: #ffffff !important;
         }
         .btn-outline-primary {
-            border-color: #b89b69 !important;
-            color: #9a7c4d !important;
+            border-color: #9a7c4d !important;
+            color: #7a5f32 !important;
         }
         .btn-outline-primary:hover {
             background-color: #b89b69 !important;
-            color: #ffffff !important;
+            color: #1e252b !important;
         }
+        .text-primary { color: #7a5f32 !important; }
+        .text-muted, .page-link { color: #555c63 !important; }
+        .btn-soft-primary { background-color: #f5f0e4 !important; color: #6e5429 !important; }
+        .badge.bg-danger-subtle, .bg-danger-subtle.text-danger { color: #991b1b !important; }
+        .badge.bg-warning-subtle, .bg-warning-subtle.text-warning { color: #92400e !important; }
+        .badge.bg-info-subtle, .bg-info-subtle.text-info, .btn-soft-info { color: #075985 !important; }
+        .badge.bg-info { background-color: #0369a1 !important; color: #ffffff !important; }
+        .apexcharts-datalabel-label, .apexcharts-datalabel-value, .apexcharts-datalabels-group text { fill: #1e252b !important; }
 
         /* Tables */
         .table {
@@ -159,6 +168,7 @@
             --vz-table-hover-bg: #f5f0e4 !important;
             --vz-table-border-color: #e5e0d6 !important;
         }
+        .table td, .table th { overflow-wrap: anywhere; }
         .table th {
             background-color: #f5f0e4 !important;
             color: #1e252b !important;
@@ -192,7 +202,7 @@
         /* Status Capsule Tabs */
         .status-capsule-item.active, .nav-pills .nav-link.active {
             background-color: #b89b69 !important;
-            color: #ffffff !important;
+            color: #1e252b !important;
         }
 
         /* Auth Pages (Sign-in, Password Reset) */
@@ -246,6 +256,26 @@
             max-width: 36px;
             object-fit: contain;
         }
+        #app {
+            min-height: calc(100vh - 42px);
+        }
+        .pdf-config-logo-preview:has(img) {
+            background: #1e293b !important;
+        }
+        .teeth-wrapper .lower-teeth .tooth-wrapper ul,
+        .teeth-wrapper .upper-teeth .tooth-wrapper ul {
+            max-height: 260px;
+            overflow-y: auto;
+            z-index: 1040 !important;
+        }
+        .table td, .table th {
+            overflow-wrap: normal;
+            word-break: normal;
+        }
+        .table td .d-flex.gap-2,
+        .table td .btn-group {
+            flex-wrap: wrap;
+        }
     </style>
 
     <script src="/assets/vc-portal-runtime.js"></script>
@@ -253,13 +283,11 @@
     <link rel="modulepreload" crossorigin="" href="/assets/vendor-Cqm5GSvB.js">
     <link rel="modulepreload" crossorigin="" href="/assets/bootstrap-BxubwAgm.js">
     <link rel="stylesheet" crossorigin="" href="/assets/index-G8lhJxba.css">
-    <link rel="modulepreload" as="script" crossorigin="" href="/assets/login-BOBOEDUS.js">
     <link rel="modulepreload" as="script" crossorigin="" href="/assets/index-BC8wbgZp.js">
     <link rel="modulepreload" as="script" crossorigin="" href="/assets/BrandImage-DXYtpoY6.js">
     <link rel="modulepreload" as="script" crossorigin="" href="/assets/_plugin-vue_export-helper-DlAUqK2U.js">
     <link rel="stylesheet" crossorigin="" href="/assets/BrandImage-DazurleX.css">
     <link rel="modulepreload" as="script" crossorigin="" href="/assets/LanguageSwitcher-BXWnAtQA.js">
-    <link rel="modulepreload" as="script" crossorigin="" href="/assets/autoplay-l0sNRNKZ.js">
     <link rel="stylesheet" crossorigin="" href="/assets/pagination-DxHKOkZ5.css">
 </head>
 <body data-aos-easing="ease-out-back" data-aos-duration="1000" data-aos-delay="0">
@@ -270,11 +298,11 @@
     <div id="app"></div>
 
     <!-- Legal Policy Links -->
-    <div style="position: fixed; bottom: 8px; left: 16px; z-index: 9999; font-size: 11px; background: rgba(255,255,255,0.92); backdrop-filter: blur(4px); padding: 5px 12px; border-radius: 20px; box-shadow: 0 2px 8px rgba(0,0,0,0.12); border: 1px solid rgba(0,0,0,0.08);">
+    <footer style="padding: 10px 16px; text-align: center; font-size: 11px; background: #fcfbf8; border-top: 1px solid #e5e0d6;">
         <a href="/privacy-policy" target="_blank" style="color: #495057; text-decoration: none; font-weight: 600;">Privacy Policy</a> &nbsp;|&nbsp;
         <a href="/terms-of-service" target="_blank" style="color: #495057; text-decoration: none; font-weight: 600;">Terms of Service</a> &nbsp;|&nbsp;
-        <span style="color: #816838; font-weight: 600;"><i class="ri-shield-check-line"></i> VC Connect &bull; Privacy &amp; Compliance Notice</span>
-    </div>
+        <span style="color: #6e5429; font-weight: 600;"><i class="ri-shield-check-line"></i> VC Connect &bull; Privacy &amp; Compliance Notice</span>
+    </footer>
 
 </body>
 </html>

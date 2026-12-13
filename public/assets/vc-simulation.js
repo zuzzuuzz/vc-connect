@@ -8,6 +8,7 @@
     let playInterval = null;
     let showAligner = true;
     let animFrameId = null;
+    let upperCrownGeo, lowerCrownGeo, attGeo, enamelMat, attMat;
 
     function getCaseIdFromPath() {
         const match = window.location.pathname.match(/\/simulation\/([^/]+)/);
@@ -113,14 +114,10 @@
         return c;
     }
 
-    function createTooth(x, y, z, rotY, scaleY) {
+    function createTooth(x, y, z, rotY, isUpper) {
         const group = new THREE.Group();
-        const crownGeo = new THREE.CylinderGeometry(0.7, 0.85, 1.8 * scaleY, 16);
-        const enamelMat = new THREE.MeshPhongMaterial({ color: 0xf4f3ec, specular: 0x666666, shininess: 90 });
-        group.add(new THREE.Mesh(crownGeo, enamelMat));
+        group.add(new THREE.Mesh(isUpper ? upperCrownGeo : lowerCrownGeo, enamelMat));
 
-        const attGeo = new THREE.BoxGeometry(0.3, 0.5, 0.25);
-        const attMat = new THREE.MeshPhongMaterial({ color: 0x0ab39c, shininess: 80 });
         const attachment = new THREE.Mesh(attGeo, attMat);
         attachment.position.set(0, 0, 0.85);
         group.add(attachment);
@@ -133,14 +130,19 @@
     function buildDentalArches() {
         upperArch = new THREE.Group();
         lowerArch = new THREE.Group();
+        upperCrownGeo = new THREE.CylinderGeometry(0.7, 0.85, 1.8 * 1.1, 16);
+        lowerCrownGeo = new THREE.CylinderGeometry(0.7, 0.85, 1.8 * 0.95, 16);
+        attGeo = new THREE.BoxGeometry(0.3, 0.5, 0.25);
+        enamelMat = new THREE.MeshPhongMaterial({ color: 0xf4f3ec, specular: 0x666666, shininess: 90 });
+        attMat = new THREE.MeshPhongMaterial({ color: 0x0ab39c, shininess: 80 });
         const numTeeth = 14;
         for (let i = 0; i < numTeeth; i++) {
             const angle = (i / (numTeeth - 1)) * Math.PI;
             const x = -Math.cos(angle) * 6.2;
             const z = -Math.sin(angle) * 6.8 + 2.5;
             const rotY = angle - Math.PI / 2;
-            upperArch.add(createTooth(x, 1.4, z, rotY, 1.1));
-            lowerArch.add(createTooth(x * 0.94, -1.4, z * 0.94, rotY, 0.95));
+            upperArch.add(createTooth(x, 1.4, z, rotY, true));
+            lowerArch.add(createTooth(x * 0.94, -1.4, z * 0.94, rotY, false));
         }
 
         const alignerMat = new THREE.MeshPhysicalMaterial({
@@ -183,6 +185,7 @@
         currentStep = parseInt(val, 10) || 1;
         setText('stageLabel', `Stage ${String(currentStep).padStart(2, '0')} / ${String(totalSteps).padStart(2, '0')}`);
         applyStageMorph(currentStep);
+        requestRender();
     }
 
     function togglePlay() {
@@ -210,15 +213,16 @@
         else if (angle === 'lower') { scene.rotation.set(-Math.PI / 2.2, 0, 0); camera.position.set(0, -15, 20); }
         else if (angle === 'right') { scene.rotation.set(0, -Math.PI / 2.5, 0); camera.position.set(15, 0, 22); }
         else if (angle === 'left') { scene.rotation.set(0, Math.PI / 2.5, 0); camera.position.set(-15, 0, 22); }
+        camera.lookAt(0, 0, 0);
+        requestRender();
     }
 
-    function animate() {
-        if (document.hidden) {
+    function requestRender() {
+        if (animFrameId || document.hidden || !renderer || !scene || !camera) return;
+        animFrameId = requestAnimationFrame(() => {
             animFrameId = null;
-            return;
-        }
-        animFrameId = requestAnimationFrame(animate);
-        if (renderer && scene && camera) renderer.render(scene, camera);
+            renderer.render(scene, camera);
+        });
     }
 
     async function init() {
@@ -247,6 +251,7 @@
         scene.background = new THREE.Color(0x111420);
         camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 1000);
         camera.position.set(0, 5, 28);
+        camera.lookAt(0, 0, 0);
 
         renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
         renderer.setSize(window.innerWidth, window.innerHeight);
@@ -275,17 +280,20 @@
             scene.rotation.x += (e.clientY - prevY) * 0.008;
             prevX = e.clientX;
             prevY = e.clientY;
+            requestRender();
         });
         window.addEventListener('wheel', e => {
             camera.position.z = Math.max(10, Math.min(60, camera.position.z + e.deltaY * 0.02));
+            requestRender();
         });
         window.addEventListener('resize', () => {
             camera.aspect = window.innerWidth / window.innerHeight;
             camera.updateProjectionMatrix();
             renderer.setSize(window.innerWidth, window.innerHeight);
+            requestRender();
         });
 
-        animate();
+        requestRender();
     }
 
     document.addEventListener('DOMContentLoaded', () => {
@@ -297,6 +305,7 @@
             showAligner = !showAligner;
             if (upperAligner) upperAligner.visible = showAligner;
             if (lowerAligner) lowerAligner.visible = showAligner;
+            requestRender();
         });
         const playBtn = document.getElementById('playBtn');
         if (playBtn) playBtn.addEventListener('click', togglePlay);
@@ -319,15 +328,15 @@
             if (scene && camera) {
                 scene.rotation.set(0, 0, 0);
                 camera.position.set(0, 5, 28);
+                camera.lookAt(0, 0, 0);
+                requestRender();
             }
         });
         const slider = document.getElementById('stageSlider');
         if (slider) slider.addEventListener('input', e => onSliderChange(e.target.value));
 
         document.addEventListener('visibilitychange', () => {
-            if (!document.hidden && !animFrameId && renderer && scene && camera) {
-                animate();
-            }
+            if (!document.hidden) requestRender();
         });
         window.addEventListener('beforeunload', () => {
             if (playInterval) clearInterval(playInterval);

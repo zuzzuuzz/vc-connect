@@ -1,4 +1,5 @@
 const http = require('http');
+const TEST_PORT = Number(process.env.TEST_PORT) || 8000;
 
 let authToken = null;
 
@@ -7,7 +8,7 @@ function req(path, method = 'GET', body = null) {
         const payload = body ? JSON.stringify(body) : null;
         const options = {
             hostname: 'localhost',
-            port: 8000,
+            port: TEST_PORT,
             path: path,
             method: method,
             headers: {

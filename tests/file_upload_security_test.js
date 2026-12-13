@@ -1,4 +1,5 @@
 const http = require('http');
+const TEST_PORT = Number(process.env.TEST_PORT) || 8000;
 
 let authToken = null;
 
@@ -10,7 +11,7 @@ function loginAdmin() {
         });
         const req = http.request({
             hostname: 'localhost',
-            port: 8000,
+            port: TEST_PORT,
             path: '/api/auth/login',
             method: 'POST',
             headers: {
@@ -46,7 +47,7 @@ function uploadFile(filename, content, contentType = 'text/plain') {
 
         const req = http.request({
             hostname: 'localhost',
-            port: 8000,
+            port: TEST_PORT,
             path: '/api/cases/1/step-files',
             method: 'POST',
             headers: {
@@ -74,7 +75,7 @@ function reqFile(path, headers = {}) {
     return new Promise((resolve) => {
         const req = http.request({
             hostname: 'localhost',
-            port: 8000,
+            port: TEST_PORT,
             path: path,
             method: 'GET',
             headers

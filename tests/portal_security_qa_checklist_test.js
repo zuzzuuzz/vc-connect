@@ -7,7 +7,7 @@ const fs = require('fs');
 const path = require('path');
 
 const BASE_HOST = 'localhost';
-const BASE_PORT = 8000;
+const BASE_PORT = Number(process.env.TEST_PORT) || 8000;
 
 function request(urlPath, method = 'GET', headers = {}, body = null) {
     return new Promise((resolve) => {

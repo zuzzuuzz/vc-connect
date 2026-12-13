@@ -70,7 +70,8 @@ function createBackup(customPayload = null, portalConfigOverride = null) {
         clients: snapshot.clients || [],
         users: snapshot.users || [],
         cases: snapshot.cases || [],
-        invoices: snapshot.invoices || []
+        invoices: snapshot.invoices || [],
+        rawTables: snapshot.rawTables || null
     });
 
     let fileInventory = [];

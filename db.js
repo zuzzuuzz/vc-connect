@@ -4,18 +4,33 @@ const crypto = require('crypto');
 const { DatabaseSync } = require('node:sqlite');
 
 const ALL_PERMISSION_NAMES = [
-    'view_users', 'manage_users_permissions',
-    'view_clients', 'edit_clients',
-    'view_sub_clients', 'edit_sub_clients',
-    'view_vendors', 'edit_vendors', 'allocate_vendor_clients',
-    'view_cases', 'create_cases', 'delete_cases', 'view_case_activities',
-    'view_treatment_plans', 'create_treatment_plans', 'edit_treatment_plans', 'view_treatment_plan_reviews',
-    'view_invoices', 'create_invoices', 'export_invoices',
+    'view_users', 'manage_users_permissions', 'change_users_password',
+    'view_clients', 'create_clients', 'edit_clients', 'delete_clients', 'change_clients_status', 'authorize_sub_clients', 'edit_login_details',
+    'view_sub_clients', 'create_sub_clients', 'edit_sub_clients', 'delete_sub_clients', 'change_sub_clients_status', 'can_have_sub_clients',
+    'view_vendors', 'create_vendors', 'edit_vendors', 'delete_vendors', 'allocate_vendor_clients',
+    'create_services', 'edit_services', 'delete_services', 'change_services_status',
+    'view_cases', 'create_cases', 'update_cases_details', 'update_patient_details', 'change_case_status', 'change_case_planner', 'change_case_client', 'change_case_shipment_address', 'change_shipment_address', 'delete_cases', 'delete_draft_cases', 'delete_comments', 'can_comment_to_client', 'poke_case_members', 'view_case_activities',
+    'view_treatment_plans', 'create_treatment_plans', 'edit_treatment_plans', 'delete_treatment_plans', 'view_treatment_plan_reviews', 'evaluate_treatment_plans', 'pay_before_tp_approval',
+    'view_step_files', 'create_step_files', 'edit_step_files', 'delete_step_files', 'update_step_file_status',
+    'view_manufacturing', 'change_manufacturing_status', 'view_manufacturing_comments',
+    'view_invoices', 'create_invoices', 'generate_invoices', 'generate_sub_client_invoices', 'export_invoices', 'pay_invoices', 'mark_invoices_paid', 'issue_invoices', 'cancel_invoices',
     'view_roles', 'manage_roles_permissions',
-    'view_bank_accounts',
+    'view_bank_accounts', 'create_bank_accounts', 'edit_bank_accounts', 'delete_bank_accounts',
     'manage_stripe_platform', 'manage_stripe_connect',
-    'view_api_credentials'
+    'view_api_credentials', 'create_api_credentials', 'edit_api_credentials', 'delete_api_credentials', 'regenerate_api_secret_key',
+    'send_password_reset_request'
 ];
+
+const ROLE_DEFAULT_PERMS = {
+    'super-admin': ALL_PERMISSION_NAMES,
+    'admin': ALL_PERMISSION_NAMES.filter(p => p !== 'manage_stripe_platform'),
+    'case-coordinator': ['view_clients', 'view_sub_clients', 'view_cases', 'create_cases', 'update_cases_details', 'change_case_status', 'can_comment_to_client', 'poke_case_members', 'view_case_activities', 'view_treatment_plans', 'edit_treatment_plans', 'view_invoices'],
+    'planner': ['view_clients', 'view_vendors', 'view_cases', 'update_cases_details', 'change_case_status', 'change_case_planner', 'change_shipment_address', 'can_comment_to_client', 'poke_case_members', 'view_case_activities', 'view_treatment_plans', 'create_treatment_plans', 'edit_treatment_plans', 'delete_treatment_plans', 'view_treatment_plan_reviews', 'view_step_files', 'create_step_files', 'edit_step_files', 'delete_step_files', 'update_step_file_status', 'view_manufacturing', 'view_manufacturing_comments'],
+    'client': ['view_clients', 'view_sub_clients', 'can_have_sub_clients', 'view_cases', 'create_cases', 'update_cases_details', 'update_patient_details', 'change_case_shipment_address', 'change_shipment_address', 'delete_draft_cases', 'view_case_activities', 'view_treatment_plans', 'evaluate_treatment_plans', 'view_step_files', 'update_step_file_status', 'view_manufacturing', 'view_manufacturing_comments', 'view_invoices', 'pay_invoices'],
+    'sub-client': ['view_cases', 'create_cases', 'update_cases_details', 'update_patient_details', 'delete_draft_cases', 'view_case_activities', 'view_treatment_plans', 'evaluate_treatment_plans', 'view_step_files', 'update_step_file_status'],
+    'vendor': ['view_vendors', 'view_cases', 'view_step_files', 'view_manufacturing', 'change_manufacturing_status', 'view_manufacturing_comments'],
+    'accounts': ['view_invoices', 'create_invoices', 'generate_invoices', 'generate_sub_client_invoices', 'export_invoices', 'view_bank_accounts', 'create_bank_accounts', 'edit_bank_accounts', 'delete_bank_accounts', 'mark_invoices_paid', 'issue_invoices', 'cancel_invoices']
+};
 
 const PERMISSION_MATRIX = {
     'super-admin': {
@@ -32,13 +47,13 @@ const PERMISSION_MATRIX = {
     },
     'planner': {
         view_all_cases: 'Y', create_edit_case: 'Y', upload_scans_photos: 'Y',
-        approve_treatment_plan: 'Y', view_production_queue: 'Y', update_production_status: 'N',
+        approve_treatment_plan: 'N', view_production_queue: 'Y', update_production_status: 'N',
         view_invoices: 'N', create_edit_invoices: 'N', delete_anything: 'N',
         export_data: 'N', manage_users_roles: 'N', view_audit_log: 'N'
     },
     'vendor': {
         view_all_cases: 'Assigned', create_edit_case: 'N', upload_scans_photos: 'N',
-        approve_treatment_plan: 'N', view_production_queue: 'Y', update_production_status: 'Y',
+        approve_treatment_plan: 'N', view_production_queue: 'Y', update_production_status: 'Assigned',
         view_invoices: 'N', create_edit_invoices: 'N', delete_anything: 'N',
         export_data: 'N', manage_users_roles: 'N', view_audit_log: 'N'
     },
@@ -379,7 +394,19 @@ function createDatabase(customPath = null) {
             swift_code TEXT,
             currency TEXT NOT NULL DEFAULT 'AED',
             branch TEXT,
-            is_default INTEGER NOT NULL DEFAULT 0
+            is_default INTEGER NOT NULL DEFAULT 0,
+            extra_json TEXT DEFAULT '{}'
+        );
+
+        CREATE TABLE IF NOT EXISTS client_api_credentials (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            client_id INTEGER NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            app_key TEXT NOT NULL,
+            secret_hash TEXT,
+            rate_limit INTEGER NOT NULL DEFAULT 60,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS chat_messages (
@@ -451,6 +478,9 @@ function createDatabase(customPath = null) {
         );
     `);
 
+    try { sqlite.exec("ALTER TABLE bank_accounts ADD COLUMN extra_json TEXT DEFAULT '{}'"); } catch (e) {}
+    try { sqlite.exec("ALTER TABLE case_comments ADD COLUMN is_internal INTEGER NOT NULL DEFAULT 0"); } catch (e) {}
+
     function runTransaction(fn) {
         sqlite.exec('BEGIN IMMEDIATE');
         try {
@@ -469,6 +499,8 @@ function createDatabase(customPath = null) {
         const addrs = parseJson(r.addresses_json, []);
         const extra = parseJson(r.extra_json, {});
         const status = parseJson(r.status_json, { label: 'Active', color: 'success', value: 'active' });
+        const liveCasesCount = sqlite.prepare('SELECT COUNT(*) AS cnt FROM cases WHERE client_id = ? AND is_archived = 0').get(r.id)?.cnt ?? 0;
+        const liveSubClientsCount = sqlite.prepare('SELECT COUNT(*) AS cnt FROM sub_clients WHERE parent_client_id = ?').get(r.id)?.cnt ?? 0;
         return {
             ...extra,
             id: r.id,
@@ -483,6 +515,8 @@ function createDatabase(customPath = null) {
             is_alphanumeric_case_id_active: r.is_alphanumeric_case_id_active,
             is_sub_clients_allowed: r.is_sub_clients_allowed,
             last_case_number: r.last_case_number,
+            cases_count: liveCasesCount,
+            sub_clients_count: liveSubClientsCount,
             country: r.country,
             login_uri: r.login_uri,
             status,
@@ -497,20 +531,27 @@ function createDatabase(customPath = null) {
         if (!row) return null;
         const r = plain(row);
         const extra = parseJson(r.extra_json, {});
-        const permissions = parseJson(r.permissions_json, []);
+        const storedPerms = parseJson(r.permissions_json, []);
+        const roleRow = sqlite.prepare('SELECT permissions_json FROM roles WHERE name = ?').get(r.role_slug);
+        const roleDefaults = roleRow
+            ? parseJson(roleRow.permissions_json, ROLE_DEFAULT_PERMS[r.role_slug] || [])
+            : (ROLE_DEFAULT_PERMS[r.role_slug] || []);
+        const permissions = Array.from(new Set([...(Array.isArray(storedPerms) ? storedPerms : []), ...(Array.isArray(roleDefaults) ? roleDefaults : [])]));
+        const RESTRICTED_ASSOC_PERMS = new Set(['view_clients', 'view_sub_clients', 'create_sub_clients', 'edit_sub_clients', 'delete_sub_clients', 'change_sub_clients_status', 'can_have_sub_clients', 'pay_invoices']);
+        const effectivePermissions = Boolean(r.see_only_own_uploads)
+            ? permissions.filter(p => !RESTRICTED_ASSOC_PERMS.has(p))
+            : permissions;
         const integrations = parseJson(r.integrations_json, {});
         const assignedRoleModal = parseJson(r.assigned_role_modal_json, null);
+        if ((r.role_slug === 'client' || r.role_slug === 'sub-client') && r.client_id && assignedRoleModal && typeof assignedRoleModal === 'object') {
+            assignedRoleModal.id = Number(r.client_id);
+        }
         const status = parseJson(r.status_json, { label: 'Active', value: r.status_value || 'active', color: r.status_value === 'active' ? 'success' : 'secondary' });
         let clientObj = extra.client || null;
         if (!clientObj && r.client_id) {
-            const cRow = clientMap ? clientMap.get(r.client_id) : sqlite.prepare('SELECT id, name, case_id_prefix, is_manufacturing_active FROM clients WHERE id = ?').get(r.client_id);
+            const cRow = clientMap ? clientMap.get(r.client_id) : sqlite.prepare('SELECT * FROM clients WHERE id = ?').get(r.client_id);
             if (cRow) {
-                clientObj = {
-                    id: cRow.id,
-                    name: cRow.name,
-                    case_id_prefix: cRow.case_id_prefix,
-                    is_manufacturing_active: cRow.is_manufacturing_active
-                };
+                clientObj = mapClientRow(cRow);
             }
         }
         return {
@@ -532,7 +573,7 @@ function createDatabase(customPath = null) {
             profile_pic_url: r.profile_pic_url,
             password_hash: r.password_hash,
             password_salt: r.password_salt,
-            permissions,
+            permissions: effectivePermissions,
             integrations,
             assigned_role_modal: assignedRoleModal,
             client: clientObj,
@@ -594,6 +635,8 @@ function createDatabase(customPath = null) {
             deadline: r.deadline,
             upper_aligners: r.upper_aligners,
             lower_aligners: r.lower_aligners,
+            upperAlignerCount: r.upper_aligners,
+            lowerAlignerCount: r.lower_aligners,
             chief_complaint: r.chief_complaint,
             chiefComplaint: r.chief_complaint,
             malocclusion: r.malocclusion,
@@ -678,6 +721,32 @@ function createDatabase(customPath = null) {
         const total = r.total_fils / 100;
         const amountPaid = r.amount_paid_fils / 100;
         const balanceDue = r.balance_due_fils / 100;
+        const rawProof = parseJson(r.payment_proof_json, null);
+        const normProof = (p, idx) => {
+            if (!p) return null;
+            const st = p.status || (r.payment_status === 'paid' ? 'accepted' : r.payment_status === 'failed' ? 'declined' : 'pending');
+            const stLabel = p.status_label || (st === 'accepted' ? 'Accepted' : st === 'declined' ? 'Declined' : 'Pending Review');
+            const ts = p.submitted_at || r.created_at;
+            return {
+                ...p,
+                id: p.id || idx + 1,
+                file_url: p.file_url || (p.filename ? `/uploads/${p.filename}` : null),
+                status: st,
+                status_label: stLabel,
+                created_at: typeof p.created_at === 'object' ? p.created_at : { timestamp: ts, human_readable: ts }
+            };
+        };
+        const proofs = rawProof ? (Array.isArray(rawProof) ? rawProof.map(normProof).filter(Boolean) : [normProof(rawProof, 0)]) : [];
+        const defBank = sqlite.prepare('SELECT * FROM bank_accounts ORDER BY is_default DESC, id ASC LIMIT 1').get();
+        const bankAccount = defBank ? {
+            id: defBank.id,
+            bank_name: defBank.bank_name,
+            account_holder_name: defBank.account_name,
+            account_number: defBank.account_number,
+            iban: defBank.iban,
+            swift_bic: defBank.swift_code,
+            currency: defBank.currency
+        } : null;
         const out = {
             id: r.id,
             invoice_number: r.invoice_number,
@@ -705,10 +774,17 @@ function createDatabase(customPath = null) {
             is_locked: Boolean(r.is_locked),
             due_date: r.due_date,
             issued_at: r.issued_at,
+            issue_date: r.issued_at,
             created_at: r.created_at,
+            drafted_at: r.created_at,
+            payment_method: 'bank_transfer',
+            payment_method_label: 'Bank Transfer / Stripe',
+            payment_gateway: 'stripe',
+            bank_account: bankAccount,
             notes: r.notes || '',
             items,
-            payment_proof: parseJson(r.payment_proof_json, null)
+            payment_proof: proofs[0] || null,
+            payment_proofs: proofs
         };
         if (payments) out.payments = payments;
         return out;
@@ -844,14 +920,14 @@ function createDatabase(customPath = null) {
 
             // 4. Roles
             const seedRoles = [
-                { id: 1, name: 'super-admin', label: 'Super Admin', permissions: ALL_PERMISSION_NAMES },
-                { id: 2, name: 'admin', label: 'Admin', permissions: ALL_PERMISSION_NAMES.filter(p => p !== 'manage_stripe_platform') },
-                { id: 3, name: 'case-coordinator', label: 'Case Coordinator', permissions: ['view_clients', 'view_sub_clients', 'view_cases', 'create_cases', 'view_case_activities', 'view_treatment_plans', 'edit_treatment_plans', 'view_invoices'] },
-                { id: 4, name: 'planner', label: 'CAD Planner', permissions: ['view_clients', 'view_vendors', 'view_cases', 'edit_treatment_plans'] },
-                { id: 5, name: 'client', label: 'Client / Doctor', permissions: ['view_clients', 'view_sub_clients', 'view_cases', 'create_cases', 'view_case_activities', 'view_treatment_plans', 'edit_treatment_plans', 'view_invoices'] },
-                { id: 6, name: 'sub-client', label: 'Sub Client', permissions: ['view_cases', 'create_cases', 'view_case_activities', 'view_treatment_plans', 'edit_treatment_plans'] },
-                { id: 7, name: 'vendor', label: 'Vendor / Lab', permissions: ['view_vendors', 'view_cases'] },
-                { id: 8, name: 'accounts', label: 'Accounts', permissions: ['view_invoices', 'create_invoices', 'export_invoices', 'view_bank_accounts'] }
+                { id: 1, name: 'super-admin', label: 'Super Admin', permissions: ROLE_DEFAULT_PERMS['super-admin'] },
+                { id: 2, name: 'admin', label: 'Admin', permissions: ROLE_DEFAULT_PERMS['admin'] },
+                { id: 3, name: 'case-coordinator', label: 'Case Coordinator', permissions: ROLE_DEFAULT_PERMS['case-coordinator'] },
+                { id: 4, name: 'planner', label: 'CAD Planner', permissions: ROLE_DEFAULT_PERMS['planner'] },
+                { id: 5, name: 'client', label: 'Client / Doctor', permissions: ROLE_DEFAULT_PERMS['client'] },
+                { id: 6, name: 'sub-client', label: 'Sub Client', permissions: ROLE_DEFAULT_PERMS['sub-client'] },
+                { id: 7, name: 'vendor', label: 'Vendor / Lab', permissions: ROLE_DEFAULT_PERMS['vendor'] },
+                { id: 8, name: 'accounts', label: 'Accounts', permissions: ROLE_DEFAULT_PERMS['accounts'] }
             ];
             const insRole = sqlite.prepare('INSERT INTO roles (id, name, label, permissions_json, created_at) VALUES (?, ?, ?, ?, ?)');
             for (const r of seedRoles) {
@@ -864,7 +940,7 @@ function createDatabase(customPath = null) {
                     id: 1, name: 'VelourCare Super Administrator', first_name: 'VelourCare', last_name: 'Super Administrator',
                     username: 'admin', email: 'admin@velourcare.com', phone: '+971 4 800 8356', role_slug: 'super-admin',
                     gender: 'female', is_super_admin: 1, client_id: 1, see_only_own_uploads: 0,
-                    profile_pic_url: '/assets/velourcare-square.png', permissions: ALL_PERMISSION_NAMES,
+                    profile_pic_url: '/assets/velourcare-square.png', permissions: ROLE_DEFAULT_PERMS['super-admin'],
                     integrations: { waveatp: true, smile_inspector: true },
                     assigned_role_modal: { id: 1, name: 'VelourCare Orthodontics HQ', company_name: 'VC Connect', login_uri: 'velourcare', login_image_url: '/assets/login-page-logo-BDn48l5g.jpeg', navigation_logo_url: '/assets/vc-connect-logo-v2.png', logo_url: '/assets/vc-connect-square-v2.png' }
                 },
@@ -873,16 +949,16 @@ function createDatabase(customPath = null) {
                     username: 'doctor', email: 'doctor@velourcare.com', phone: '+971 50 123 4567', role_slug: 'client',
                     gender: 'male', is_super_admin: 0, client_id: 1, see_only_own_uploads: 0,
                     profile_pic_url: '/assets/vc-connect-square-v2.png',
-                    permissions: ['view_clients', 'view_sub_clients', 'view_cases', 'create_cases', 'view_case_activities', 'view_treatment_plans', 'edit_treatment_plans', 'view_invoices'],
+                    permissions: ROLE_DEFAULT_PERMS['client'],
                     integrations: { waveatp: true, smile_inspector: true },
-                    assigned_role_modal: { id: 2, name: 'Wright Orthodontic Clinic', company_name: 'VC Connect', login_uri: 'wright-ortho', login_image_url: '/assets/login-page-logo-BDn48l5g.jpeg', navigation_logo_url: '/assets/vc-connect-logo-v2.png', logo_url: '/assets/vc-connect-square-v2.png', sub_client_feature_access: { step_files: true, invoices: true, chat: true } }
+                    assigned_role_modal: { id: 1, name: 'Wright Orthodontic Clinic', company_name: 'VC Connect', login_uri: 'wright-ortho', login_image_url: '/assets/login-page-logo-BDn48l5g.jpeg', navigation_logo_url: '/assets/vc-connect-logo-v2.png', logo_url: '/assets/vc-connect-square-v2.png', sub_client_feature_access: { step_files: true, invoices: true, chat: true } }
                 },
                 {
                     id: 3, name: 'Sarah Miller (Senior CAD Planner)', first_name: 'Sarah', last_name: 'Miller',
                     username: 'planner', email: 'planner@velourcare.com', phone: '+971 4 800 8358', role_slug: 'planner',
                     gender: 'female', is_super_admin: 0, client_id: null, see_only_own_uploads: 0,
                     profile_pic_url: '/assets/vc-connect-square-v2.png',
-                    permissions: ['view_clients', 'view_vendors', 'view_cases', 'edit_treatment_plans'],
+                    permissions: ROLE_DEFAULT_PERMS['planner'],
                     integrations: { waveatp: true, smile_inspector: true },
                     assigned_role_modal: { id: 3, name: 'VelourCare Digital Planning Studio', company_name: 'VC Connect', navigation_logo_url: '/assets/vc-connect-logo-v2.png' }
                 },
@@ -891,7 +967,7 @@ function createDatabase(customPath = null) {
                     username: 'lab', email: 'lab@velourcare.com', phone: '+971 4 800 8359', role_slug: 'vendor',
                     gender: 'other', is_super_admin: 0, client_id: null, see_only_own_uploads: 0,
                     profile_pic_url: '/assets/vc-connect-square-v2.png',
-                    permissions: ['view_vendors', 'view_cases'],
+                    permissions: ROLE_DEFAULT_PERMS['vendor'],
                     integrations: { waveatp: true, smile_inspector: true },
                     assigned_role_modal: { id: 4, name: 'VelourCare 3D Production Lab', company_name: 'VC Connect', navigation_logo_url: '/assets/vc-connect-logo-v2.png' }
                 },
@@ -900,7 +976,7 @@ function createDatabase(customPath = null) {
                     username: 'accounts', email: 'accounts@velourcare.com', phone: '+971 4 800 8355', role_slug: 'accounts',
                     gender: 'male', is_super_admin: 0, client_id: null, see_only_own_uploads: 0,
                     profile_pic_url: '/assets/vc-connect-square-v2.png',
-                    permissions: ['view_invoices', 'create_invoices', 'export_invoices', 'view_bank_accounts'],
+                    permissions: ROLE_DEFAULT_PERMS['accounts'],
                     integrations: { waveatp: false, smile_inspector: false },
                     assigned_role_modal: { id: 5, name: 'VelourCare Finance & Accounts', company_name: 'VC Connect', navigation_logo_url: '/assets/vc-connect-logo-v2.png' }
                 },
@@ -909,9 +985,9 @@ function createDatabase(customPath = null) {
                     username: 'doctor_b', email: 'doctor_b@velourcare.com', phone: '+971 2 644 8899', role_slug: 'client',
                     gender: 'female', is_super_admin: 0, client_id: 2, see_only_own_uploads: 0,
                     profile_pic_url: '/assets/velourcare-square.png',
-                    permissions: ['view_clients', 'view_sub_clients', 'view_cases', 'create_cases', 'view_case_activities', 'view_treatment_plans', 'edit_treatment_plans', 'view_invoices'],
+                    permissions: ROLE_DEFAULT_PERMS['client'],
                     integrations: { waveatp: true, smile_inspector: true },
-                    assigned_role_modal: { id: 6, name: 'Emirates Smile Design Dental Center', company_name: 'Emirates Smile Design Center', login_uri: 'emirates-smile', login_image_url: '/assets/login-page-logo-BDn48l5g.jpeg', navigation_logo_url: '/assets/vc-connect-logo-v2.png', logo_url: '/assets/vc-connect-square-v2.png' }
+                    assigned_role_modal: { id: 2, name: 'Emirates Smile Design Dental Center', company_name: 'Emirates Smile Design Center', login_uri: 'emirates-smile', login_image_url: '/assets/login-page-logo-BDn48l5g.jpeg', navigation_logo_url: '/assets/vc-connect-logo-v2.png', logo_url: '/assets/vc-connect-square-v2.png' }
                 },
                 {
                     id: 7, name: 'Unassigned Staff (Pending Role)', first_name: 'Unassigned', last_name: 'User',
@@ -925,9 +1001,9 @@ function createDatabase(customPath = null) {
                     username: 'doctor_associate', email: 'associate@wrightortho.com', phone: '+971 4 398 2212', role_slug: 'client',
                     gender: 'female', is_super_admin: 0, client_id: 1, see_only_own_uploads: 1,
                     profile_pic_url: '/assets/vc-connect-square-v2.png',
-                    permissions: ['view_clients', 'view_sub_clients', 'view_cases', 'create_cases', 'view_case_activities', 'view_treatment_plans', 'edit_treatment_plans', 'view_invoices'],
+                    permissions: ROLE_DEFAULT_PERMS['client'],
                     integrations: { waveatp: true, smile_inspector: true },
-                    assigned_role_modal: { id: 2, name: 'Wright Orthodontic Clinic', company_name: 'Wright Orthodontics', login_uri: 'wright-ortho', login_image_url: '/assets/login-page-logo-BDn48l5g.jpeg', navigation_logo_url: '/assets/vc-connect-logo-v2.png', logo_url: '/assets/vc-connect-square-v2.png' }
+                    assigned_role_modal: { id: 1, name: 'Wright Orthodontic Clinic', company_name: 'Wright Orthodontics', login_uri: 'wright-ortho', login_image_url: '/assets/login-page-logo-BDn48l5g.jpeg', navigation_logo_url: '/assets/vc-connect-logo-v2.png', logo_url: '/assets/vc-connect-square-v2.png' }
                 }
             ];
             const insUser = sqlite.prepare(`
@@ -1102,11 +1178,12 @@ function createDatabase(customPath = null) {
                 '2026-10-24 14:00'
             );
 
-            // 9. Step Files & Seed Attachments on Case 1
-            sqlite.prepare(`
+            // 9. Step Files & Seed Attachments on Case 1 & Case 4
+            const insStep = sqlite.prepare(`
                 INSERT INTO step_files (id, case_id, client_id, uploader_id, v_tratransfer_link, description, disk_filename, zip_file_url, zip_file_name, status_json, created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            `).run(
+            `);
+            insStep.run(
                 1, 1, 1, 3,
                 'https://wetransfer.com/downloads/velourcare-step-files-001',
                 '<p><strong>Steps 01-22 STL Models</strong>. Precision thermoforming models trimmed at gingival margin + 0.5mm scallop.</p>',
@@ -1116,6 +1193,21 @@ function createDatabase(customPath = null) {
                 JSON.stringify({ value: 'approved', label: 'Approved', color: 'success' }),
                 '2026-10-23 11:00', '2026-10-23 11:00'
             );
+            insStep.run(
+                2, 4, 2, 3,
+                'https://wetransfer.com/downloads/velourcare-retainer-0001',
+                '<p><strong>Dual Arch Retainer STL Set</strong> ready for clinic review and fabrication.</p>',
+                'sample-treatment-models.zip',
+                '/uploads/sample-treatment-models.zip',
+                'retainer-0001-steps.zip',
+                JSON.stringify({ value: 'client-review-pending', label: 'Pending Review', color: 'info' }),
+                '2026-10-24 10:00', '2026-10-24 10:00'
+            );
+
+            sqlite.prepare(`
+                INSERT INTO client_api_credentials (id, client_id, name, app_key, secret_hash, rate_limit, is_active, created_at)
+                VALUES (1, 1, 'EMR / Dental Clinic PMS Integration', 'vc_live_pms_9f8a7b6c', '', 60, 1, '2026-03-15')
+            `).run();
 
             sqlite.prepare(`
                 INSERT INTO case_attachments (case_id, client_id, uploader_id, disk_filename, original_name, file_url, file_size, mime_type, created_at)
@@ -1173,6 +1265,34 @@ function createDatabase(customPath = null) {
     }
 
     seedIfEmpty();
+
+    // Idempotent Round-2 migration for existing SQLite files
+    if (!sqlite.prepare("SELECT value_json FROM portal_settings WHERE key = 'r2_perms_v3'").get()) {
+        runTransaction(() => {
+            for (const [roleName, perms] of Object.entries(ROLE_DEFAULT_PERMS)) {
+                const row = sqlite.prepare('SELECT id, permissions_json FROM roles WHERE name = ?').get(roleName);
+                if (row) {
+                    const merged = Array.from(new Set([...parseJson(row.permissions_json, []), ...perms]));
+                    sqlite.prepare('UPDATE roles SET permissions_json = ? WHERE id = ?').run(JSON.stringify(merged), row.id);
+                }
+            }
+            for (const uRow of sqlite.prepare('SELECT id, role_slug, permissions_json FROM users WHERE id <= 8').all()) {
+                const defaults = ROLE_DEFAULT_PERMS[uRow.role_slug] || [];
+                const merged = Array.from(new Set([...parseJson(uRow.permissions_json, []), ...defaults]));
+                sqlite.prepare('UPDATE users SET permissions_json = ? WHERE id = ?').run(JSON.stringify(merged), uRow.id);
+            }
+            if (sqlite.prepare('SELECT COUNT(*) AS cnt FROM client_api_credentials').get().cnt === 0 && sqlite.prepare('SELECT id FROM clients WHERE id = 1').get()) {
+                sqlite.prepare("INSERT INTO client_api_credentials (client_id, name, app_key, secret_hash, rate_limit, is_active, created_at) VALUES (1, 'EMR / Dental Clinic PMS Integration', 'vc_live_pms_9f8a7b6c', '', 60, 1, '2026-03-15')").run();
+            }
+            if (sqlite.prepare('SELECT COUNT(*) AS cnt FROM step_files WHERE case_id = 4').get().cnt === 0 && sqlite.prepare('SELECT id, client_id FROM cases WHERE id = 4').get()) {
+                sqlite.prepare(`
+                    INSERT INTO step_files (case_id, client_id, uploader_id, v_tratransfer_link, description, disk_filename, zip_file_url, zip_file_name, status_json, created_at, updated_at)
+                    VALUES (4, 2, 3, 'https://wetransfer.com/downloads/velourcare-retainer-0001', '<p><strong>Dual Arch Retainer STL Set</strong> ready for clinic review and fabrication.</p>', 'sample-treatment-models.zip', '/uploads/sample-treatment-models.zip', 'retainer-0001-steps.zip', ?, '2026-10-24 10:00', '2026-10-24 10:00')
+                `).run(JSON.stringify({ value: 'client-review-pending', label: 'Pending Review', color: 'info' }));
+            }
+            sqlite.prepare("INSERT OR REPLACE INTO portal_settings (key, value_json) VALUES ('r2_perms_v3', '\"1\"')").run();
+        });
+    }
 
     function getNextInvoiceNumber() {
         const update = sqlite.prepare('UPDATE counters SET value = value + 1 WHERE name = ? RETURNING value').get('invoice_sequence');
@@ -1264,6 +1384,8 @@ function createDatabase(customPath = null) {
         sqlite.prepare('DELETE FROM idempotency_keys WHERE expires_at <= ?').run(nowMs);
     }
 
+    const BACKUP_TABLES = ['portal_settings', 'clients', 'sub_clients', 'vendors', 'bank_accounts', 'client_api_credentials', 'cases', 'case_attachments', 'step_files', 'case_comments', 'treatment_plans', 'invoices', 'invoice_payments', 'audit_logs'];
+
     function exportSnapshot({ includeAuthSecrets = false } = {}) {
         const clients = sqlite.prepare('SELECT * FROM clients ORDER BY id ASC').all().map(mapClientRow);
         const users = sqlite.prepare('SELECT * FROM users ORDER BY id ASC').all().map(r => {
@@ -1273,13 +1395,35 @@ function createDatabase(customPath = null) {
         const cases = sqlite.prepare('SELECT * FROM cases ORDER BY id ASC').all().map(mapCaseRow);
         const invoices = sqlite.prepare('SELECT * FROM invoices ORDER BY id ASC').all().map(r => mapInvoiceRow(r));
         const auditLogs = sqlite.prepare('SELECT * FROM audit_logs ORDER BY id ASC').all().map(plain);
-        return { clients, users, cases, invoices, auditLogs };
+        const rawTables = {};
+        for (const t of BACKUP_TABLES) {
+            rawTables[t] = sqlite.prepare(`SELECT * FROM ${t}`).all().map(plain);
+        }
+        return { clients, users, cases, invoices, auditLogs, rawTables };
     }
 
-    // shortcut: verifies JSON snapshot record counts and backfills empty audit_logs rather than wiping/replacing all relational tables; upgrade to SQLite `VACUUM INTO` binary backups for full point-in-time disaster recovery.
+    // shortcut: excludes users/sessions so plaintext backups never hold auth secrets; upgrade to encrypted `VACUUM INTO` for full user restore.
     function restoreSnapshot(snapshot = {}) {
         return runTransaction(() => {
-            if (Array.isArray(snapshot.auditLogs)) {
+            if (snapshot.rawTables && typeof snapshot.rawTables === 'object') {
+                for (let i = BACKUP_TABLES.length - 1; i >= 0; i--) {
+                    const t = BACKUP_TABLES[i];
+                    if (Array.isArray(snapshot.rawTables[t])) {
+                        sqlite.prepare(`DELETE FROM ${t}`).run();
+                    }
+                }
+                for (const t of BACKUP_TABLES) {
+                    const rows = snapshot.rawTables[t];
+                    if (!Array.isArray(rows) || rows.length === 0) continue;
+                    const validCols = new Set(sqlite.prepare(`PRAGMA table_info(${t})`).all().map(c => c.name));
+                    const cols = Object.keys(rows[0]).filter(c => validCols.has(c));
+                    if (cols.length === 0) continue;
+                    const ins = sqlite.prepare(`INSERT INTO ${t} (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`);
+                    for (const row of rows) {
+                        ins.run(...cols.map(c => row[c] ?? null));
+                    }
+                }
+            } else if (Array.isArray(snapshot.auditLogs)) {
                 const existing = sqlite.prepare('SELECT COUNT(*) AS cnt FROM audit_logs').get().cnt;
                 if (existing === 0) {
                     const ins = sqlite.prepare('INSERT INTO audit_logs (timestamp, user_id, username, role, client_id, action, resource_type, resource_id, details, ip_address) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
@@ -1288,8 +1432,8 @@ function createDatabase(customPath = null) {
                     }
                 }
             }
-            const casesRestored = Array.isArray(snapshot.cases) ? snapshot.cases.length : sqlite.prepare('SELECT COUNT(*) AS cnt FROM cases').get().cnt;
-            const invoicesRestored = Array.isArray(snapshot.invoices) ? snapshot.invoices.length : sqlite.prepare('SELECT COUNT(*) AS cnt FROM invoices').get().cnt;
+            const casesRestored = sqlite.prepare('SELECT COUNT(*) AS cnt FROM cases').get().cnt;
+            const invoicesRestored = sqlite.prepare('SELECT COUNT(*) AS cnt FROM invoices').get().cnt;
             return { casesRestored, invoicesRestored };
         });
     }
