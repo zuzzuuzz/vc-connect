@@ -1,7 +1,21 @@
 # VC Connect — Production Deployment & Cloudflare Go-Live Guide
 
-## Architecture Overview
-Because **VC Connect** persists clinical state in SQLite (`node:sqlite`), stores uploaded 3D dental scans/PDFs (`.stl`, `.ply`, `.zip`, `.o3c`, `.pdf`), and writes AES-256-GCM backups to disk, the recommended production topology combines:
+## Active Live Production Setup (100% Cloudflare — `https://velourcareortho.online`)
+VC Connect runs natively inside a single Cloudflare account using:
+- **Cloudflare Workers Static Assets (`./public`):** Serves edge CDN bundles (`/assets/*`, SPA HTML, legal pages) with CSP/HSTS headers, while `run_worker_first: true` protects `/uploads/*` and `/simulation*`.
+- **Cloudflare Durable Objects SQLite (`VcConnectDurableObject` via `worker.js` + `wrangler.jsonc`):** Runs Express 5 (`cloudflare:node` `httpServerHandler`) backed by durable `ctx.storage.sql` SQLite tables + chunked binary blob storage (`stored_files`, `stored_file_chunks`) and AES-256-GCM encrypted backups (`stored_backups`).
+- **Custom Domains:** `velourcareortho.online` (canonical) and `www.velourcareortho.online` (`301` redirect to root).
+
+### Redeploying Live Updates to Cloudflare
+```powershell
+npx wrangler deploy
+```
+Secrets (`SEED_DEFAULT_PASSWORD`, `BACKUP_ENCRYPTION_KEY`) live encrypted in Cloudflare Workers (`npx wrangler secret put <KEY>`) and are never committed to Git.
+
+---
+
+## Alternative Self-Hosted / Container Architecture (Railway, Render, Docker)
+Because local Node mode (`node server.js`) persists clinical state in `node:sqlite`, uploaded scans in `uploads/`, and encrypted backups in `backups/`, you can also run VC Connect in any Docker/Node 22 container behind Cloudflare:
 
 1. **Cloudflare Edge (Front Door):** Wholesale domain registration via Cloudflare Registrar, DNSSEC, **Full (Strict)** TLS, DDoS/WAF protection, HTTP/3, and Edge CDN caching for `/assets/*` (while bypassing `/api/*` and `/uploads/*`).
 2. **Persistent Node 22 Container (Origin):** Either **Option A (Managed PaaS — Railway or Render)** auto-deploying from `github.com/zuzzuuzz/vc-connect` with a `/data` volume, or **Option B (Your Own VPS)** running `Dockerfile` + `cloudflared` Zero-Trust Tunnel with zero open inbound firewall ports.

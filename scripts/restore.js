@@ -15,11 +15,15 @@ function decryptPayload(enc, secretKey) {
 }
 
 function restoreBackup(backupFilePath, dbInstance = null) {
-    if (!fs.existsSync(backupFilePath)) {
-        throw new Error(`Backup file does not exist: ${backupFilePath}`);
+    let backupData;
+    if (backupFilePath && typeof backupFilePath === 'object') {
+        backupData = backupFilePath;
+    } else {
+        if (!fs.existsSync(backupFilePath)) {
+            throw new Error(`Backup file does not exist: ${backupFilePath}`);
+        }
+        backupData = JSON.parse(fs.readFileSync(backupFilePath, 'utf8'));
     }
-
-    const backupData = JSON.parse(fs.readFileSync(backupFilePath, 'utf8'));
     if (!backupData.version || !backupData.timestamp) {
         throw new Error('Invalid backup archive format: missing version or timestamp.');
     }
@@ -36,8 +40,8 @@ function restoreBackup(backupFilePath, dbInstance = null) {
         database = decrypted.database || {};
     }
 
-    if (process.env.PERSIST_STATE !== 'false' && !process.env.DB_PATH && (!dbInstance || dbInstance.dbPath !== ':memory:') && backupData.portalConfig && typeof backupData.portalConfig === 'object') {
-        const configPath = path.join(__dirname, '..', 'data', 'portal_config.json');
+    if (process.env.PERSIST_STATE !== 'false' && !process.env.DB_PATH && (!dbInstance || (dbInstance.dbPath !== ':memory:' && dbInstance.dbPath !== 'cloudflare-do-sqlite')) && backupData.portalConfig && typeof backupData.portalConfig === 'object') {
+        const configPath = path.join(typeof __dirname === 'string' ? __dirname : '/bundle', '..', 'data', 'portal_config.json');
         const tmpPath = configPath + '.tmp';
         fs.writeFileSync(tmpPath, JSON.stringify(backupData.portalConfig, null, 2), 'utf8');
         fs.renameSync(tmpPath, configPath);
@@ -67,7 +71,7 @@ function restoreBackup(backupFilePath, dbInstance = null) {
 }
 
 if (require.main === module) {
-    const backupsDir = path.join(__dirname, '..', 'backups');
+    const backupsDir = path.join(typeof __dirname === 'string' ? __dirname : '/bundle', '..', 'backups');
     const files = fs.readdirSync(backupsDir).filter(f => f.endsWith('.json'));
     if (files.length === 0) {
         console.error('No backup files found in /backups.');

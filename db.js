@@ -1,7 +1,55 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { DatabaseSync } = require('node:sqlite');
+
+const SAFE_DIR = typeof __dirname === 'string' ? __dirname : '/bundle';
+
+function createDoSqliteAdapter(sqlStorage) {
+    const norm = v => {
+        if (v === undefined || v === null) return null;
+        if (typeof v === 'boolean') return v ? 1 : 0;
+        if (typeof Buffer !== 'undefined' && Buffer.isBuffer(v)) {
+            return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+        }
+        return v;
+    };
+    return {
+        exec(multiSql) {
+            const stmts = String(multiSql || '').split(';').map(s => s.trim()).filter(Boolean);
+            for (const stmt of stmts) {
+                if (/^(?:PRAGMA\s+(?:journal_mode|synchronous|busy_timeout)|BEGIN(?:\s+IMMEDIATE)?|COMMIT|ROLLBACK)\b/i.test(stmt)) {
+                    continue;
+                }
+                if (/^PRAGMA\s+foreign_keys\b/i.test(stmt)) {
+                    try { sqlStorage.exec(stmt); } catch (e) {}
+                    continue;
+                }
+                sqlStorage.exec(stmt);
+            }
+        },
+        prepare(sql) {
+            return {
+                all: (...p) => [...sqlStorage.exec(sql, ...p.map(norm))].map(r => ({ ...r })),
+                get: (...p) => {
+                    const rows = [...sqlStorage.exec(sql, ...p.map(norm))];
+                    return rows[0] ? { ...rows[0] } : undefined;
+                },
+                run: (...p) => {
+                    const cur = sqlStorage.exec(sql, ...p.map(norm));
+                    let meta = null;
+                    try {
+                        meta = [...sqlStorage.exec('SELECT changes() AS c, last_insert_rowid() AS id')][0];
+                    } catch (e) {}
+                    return {
+                        changes: meta?.c ?? cur?.rowsWritten ?? 0,
+                        lastInsertRowid: meta?.id ?? 0
+                    };
+                }
+            };
+        },
+        close() {}
+    };
+}
 
 const ALL_PERMISSION_NAMES = [
     'view_users', 'manage_users_permissions', 'change_users_password',
@@ -126,14 +174,22 @@ function serializeUser(u) {
     return out;
 }
 
-function createDatabase(customPath = null) {
-    const baseDataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(__dirname, 'data');
-    const dbPath = customPath || process.env.DB_PATH || (process.env.PERSIST_STATE === 'false' ? ':memory:' : path.join(baseDataDir, 'velourcare.sqlite'));
-    if (dbPath !== ':memory:') {
-        fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+function createDatabase(customPath = null, options = {}) {
+    const baseDataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(SAFE_DIR, 'data');
+    let dbPath = customPath || 'cloudflare-do-sqlite';
+    let sqlite = options.customSqlite || null;
+    if (!sqlite) {
+        const sqliteMod = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('node:sqlite') : null;
+        if (!sqliteMod || !sqliteMod.DatabaseSync) {
+            throw new Error('Built-in node:sqlite requires Node.js >= 22.5.0 or a customSqlite adapter.');
+        }
+        const { DatabaseSync } = sqliteMod;
+        dbPath = customPath || process.env.DB_PATH || (process.env.PERSIST_STATE === 'false' ? ':memory:' : path.join(baseDataDir, 'velourcare.sqlite'));
+        if (dbPath !== ':memory:') {
+            fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+        }
+        sqlite = new DatabaseSync(dbPath);
     }
-
-    const sqlite = new DatabaseSync(dbPath);
     sqlite.exec(`
         PRAGMA journal_mode = WAL;
         PRAGMA foreign_keys = ON;
@@ -477,12 +533,35 @@ function createDatabase(customPath = null) {
             key TEXT PRIMARY KEY,
             value_json TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS stored_files (
+            filename TEXT PRIMARY KEY,
+            mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+            total_size INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS stored_file_chunks (
+            filename TEXT NOT NULL REFERENCES stored_files(filename) ON DELETE CASCADE,
+            chunk_index INTEGER NOT NULL,
+            data BLOB NOT NULL,
+            PRIMARY KEY (filename, chunk_index)
+        );
+
+        CREATE TABLE IF NOT EXISTS stored_backups (
+            filename TEXT PRIMARY KEY,
+            content_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
     `);
 
     try { sqlite.exec("ALTER TABLE bank_accounts ADD COLUMN extra_json TEXT DEFAULT '{}'"); } catch (e) {}
     try { sqlite.exec("ALTER TABLE case_comments ADD COLUMN is_internal INTEGER NOT NULL DEFAULT 0"); } catch (e) {}
 
     function runTransaction(fn) {
+        if (typeof options.transactionSync === 'function') {
+            return options.transactionSync(fn);
+        }
         sqlite.exec('BEGIN IMMEDIATE');
         try {
             const result = fn();
@@ -801,9 +880,11 @@ function createDatabase(customPath = null) {
         }
 
         let portalConfig = {};
-        const cfgFile = path.join(__dirname, 'data', 'portal_config.json');
+        const cfgFile = path.join(SAFE_DIR, 'data', 'portal_config.json');
         if (fs.existsSync(cfgFile)) {
             try { portalConfig = JSON.parse(fs.readFileSync(cfgFile, 'utf8')); } catch (e) {}
+        } else {
+            try { portalConfig = require('./data/portal_config.json'); } catch (e) {}
         }
 
         runTransaction(() => {
@@ -1357,12 +1438,12 @@ function createDatabase(customPath = null) {
         if (att) return { ...att, source: 'attachment' };
         const step = sqlite.prepare('SELECT case_id, client_id, uploader_id FROM step_files WHERE disk_filename = ?').get(diskFilename);
         if (step) return { ...step, source: 'step_file' };
-        const likePattern = `%/${diskFilename}`;
+        const exactUrl = `/uploads/${diskFilename}`;
         const plan = sqlite.prepare(`
             SELECT tp.case_id, c.client_id, c.uploader_id
             FROM treatment_plans tp JOIN cases c ON c.id = tp.case_id
-            WHERE tp.ipr_chart_file_url LIKE ? OR tp.container_file_url LIKE ? OR tp.zip_file_url LIKE ?
-        `).get(likePattern, likePattern, likePattern);
+            WHERE tp.ipr_chart_file_url = ? OR tp.container_file_url = ? OR tp.zip_file_url = ?
+        `).get(exactUrl, exactUrl, exactUrl);
         if (plan) return { ...plan, source: 'treatment_plan' };
         return null;
     }
@@ -1372,12 +1453,53 @@ function createDatabase(customPath = null) {
         if (att) return true;
         const step = sqlite.prepare('SELECT 1 FROM step_files WHERE case_id = ? AND disk_filename = ?').get(caseId, diskFilename);
         if (step) return true;
-        const likePattern = `%/${diskFilename}`;
+        const exactUrl = `/uploads/${diskFilename}`;
         const plan = sqlite.prepare(`
             SELECT 1 FROM treatment_plans
-            WHERE case_id = ? AND (ipr_chart_file_url LIKE ? OR container_file_url LIKE ? OR zip_file_url LIKE ?)
-        `).get(caseId, likePattern, likePattern, likePattern);
+            WHERE case_id = ? AND (ipr_chart_file_url = ? OR container_file_url = ? OR zip_file_url = ?)
+        `).get(caseId, exactUrl, exactUrl, exactUrl);
         return Boolean(plan);
+    }
+
+    function storeFileBlob(filename, buffer, mimeType = 'application/octet-stream') {
+        const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
+        const totalSize = buf.byteLength;
+        const createdAt = new Date().toISOString();
+        const CHUNK = 1048576;
+        return runTransaction(() => {
+            sqlite.prepare('DELETE FROM stored_file_chunks WHERE filename = ?').run(filename);
+            sqlite.prepare('INSERT OR REPLACE INTO stored_files (filename, mime_type, total_size, created_at) VALUES (?, ?, ?, ?)')
+                .run(filename, mimeType || 'application/octet-stream', totalSize, createdAt);
+            const insChunk = sqlite.prepare('INSERT INTO stored_file_chunks (filename, chunk_index, data) VALUES (?, ?, ?)');
+            for (let offset = 0, idx = 0; offset < totalSize || (totalSize === 0 && idx === 0); offset += CHUNK, idx++) {
+                const slice = buf.subarray(offset, Math.min(offset + CHUNK, totalSize));
+                insChunk.run(filename, idx, new Uint8Array(slice.buffer, slice.byteOffset, slice.byteLength));
+                if (totalSize === 0) break;
+            }
+            return { filename, mimeType, totalSize };
+        });
+    }
+
+    function readFileBlob(filename) {
+        const meta = sqlite.prepare('SELECT filename, mime_type, total_size FROM stored_files WHERE filename = ?').get(filename);
+        if (!meta) return null;
+        const chunks = sqlite.prepare('SELECT data FROM stored_file_chunks WHERE filename = ? ORDER BY chunk_index ASC').all(filename);
+        const parts = chunks.map(c => {
+            if (c.data instanceof ArrayBuffer) return Buffer.from(c.data);
+            if (ArrayBuffer.isView(c.data)) return Buffer.from(c.data.buffer, c.data.byteOffset, c.data.byteLength);
+            return Buffer.from(c.data);
+        });
+        return {
+            filename: meta.filename,
+            mimeType: meta.mime_type || 'application/octet-stream',
+            totalSize: meta.total_size,
+            buffer: Buffer.concat(parts)
+        };
+    }
+
+    function deleteFileBlob(filename) {
+        sqlite.prepare('DELETE FROM stored_file_chunks WHERE filename = ?').run(filename);
+        sqlite.prepare('DELETE FROM stored_files WHERE filename = ?').run(filename);
     }
 
     function pruneExpired(nowMs = Date.now()) {
@@ -1416,8 +1538,11 @@ function createDatabase(customPath = null) {
                 for (const t of BACKUP_TABLES) {
                     const rows = snapshot.rawTables[t];
                     if (!Array.isArray(rows) || rows.length === 0) continue;
-                    const validCols = new Set(sqlite.prepare(`PRAGMA table_info(${t})`).all().map(c => c.name));
-                    const cols = Object.keys(rows[0]).filter(c => validCols.has(c));
+                    let validCols = null;
+                    try {
+                        validCols = new Set(sqlite.prepare(`PRAGMA table_info(${t})`).all().map(c => c.name));
+                    } catch (e) {}
+                    const cols = validCols ? Object.keys(rows[0]).filter(c => validCols.has(c)) : Object.keys(rows[0]);
                     if (cols.length === 0) continue;
                     const ins = sqlite.prepare(`INSERT INTO ${t} (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`);
                     for (const row of rows) {
@@ -1466,6 +1591,9 @@ function createDatabase(customPath = null) {
         queryAuditLogs,
         findFileOwnership,
         caseHasFile,
+        storeFileBlob,
+        readFileBlob,
+        deleteFileBlob,
         pruneExpired,
         exportSnapshot,
         restoreSnapshot,
@@ -1482,5 +1610,6 @@ module.exports = {
     hashPasswordAsync,
     verifyPasswordAsync,
     serializeUser,
-    createDatabase
+    createDatabase,
+    createDoSqliteAdapter
 };

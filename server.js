@@ -17,23 +17,6 @@ const {
     createDatabase
 } = require('./db');
 
-const app = express();
-app.disable('x-powered-by');
-if (process.env.TRUST_PROXY !== undefined) {
-    const tp = process.env.TRUST_PROXY;
-    app.set('trust proxy', tp === 'true' ? 1 : (tp === 'false' ? false : (Number(tp) || tp)));
-} else if (process.env.NODE_ENV === 'production') {
-    app.set('trust proxy', 1);
-}
-function getClientIp(req) {
-    if (process.env.TRUST_CLOUDFLARE === 'true' && typeof req.headers['cf-connecting-ip'] === 'string' && req.headers['cf-connecting-ip'].trim()) {
-        return req.headers['cf-connecting-ip'].trim();
-    }
-    return req.ip || '127.0.0.1';
-}
-const PORT = Number(process.env.PORT) || 8000;
-const db = createDatabase();
-
 const hasOwn = (obj, k) => typeof k === 'string' && Object.prototype.hasOwnProperty.call(obj, k);
 const isPlainScalar = v => v === undefined || v === null || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean';
 const ROLE_LABELS = {
@@ -48,7 +31,12 @@ function scalarStr(v, maxLen = 4000, fallback = '') {
     const s = String(v);
     return s.length > maxLen ? null : s;
 }
-const { hash: DUMMY_HASH, salt: DUMMY_SALT } = hashPasswordSync('dummy-constant-time-pad');
+let dummyAuthPad = null;
+function getDummyAuthPad() {
+    if (!dummyAuthPad) dummyAuthPad = hashPasswordSync('dummy-constant-time-pad');
+    return dummyAuthPad;
+}
+const PUBLIC_SAMPLE_UPLOADS = new Set(['sample-treatment-models.zip', 'sample-treatment-container.o3c', 'velourcare-ipr-chart-sample.pdf', 'sample-ipr-chart-protocol.pdf']);
 
 // ==========================================
 // HELPERS: TIMEZONE, SANITIZATION & CATALOG
@@ -126,7 +114,13 @@ function paginateParams(query, { defaultPerPage = 20, maxPerPage = 100 } = {}) {
 }
 
 function escapeLike(str) {
-    return String(str).replace(/[!%_]/g, m => '!' + m);
+    const escaped = String(str).replace(/[!%_]/g, m => '!' + m);
+    let out = '';
+    for (const ch of escaped) {
+        if (Buffer.byteLength(out + ch, 'utf8') > 44) break;
+        out += ch;
+    }
+    return out;
 }
 
 // Authoritative Server-Side Billing Catalog (values in AED minor units: fils)
@@ -209,18 +203,48 @@ function calculateInvoiceTotalsServerSide(rawItems, discountPercent = 0, taxRate
 }
 
 // ==========================================
-// FILE STORAGE, EXTENSION & MAGIC BYTE VALIDATION
+// FILE STORAGE, EXTENSION & MAGIC BYTE VALIDATION + APP FACTORY
 // ==========================================
-const uploadDir = process.env.UPLOAD_DIR
-    ? path.resolve(process.env.UPLOAD_DIR)
-    : (process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR, 'uploads') : path.join(__dirname, 'uploads'));
-const publicPath = path.join(__dirname, 'public');
-const publicUploads = path.join(publicPath, 'uploads');
-const publicAssets = path.join(publicPath, 'assets');
+function createApp(runtimeOpts = {}) {
+    const isCloudflare = Boolean(runtimeOpts.isCloudflare || globalThis.__VC_CLOUDFLARE_RUNTIME);
+    const PORT = Number(process.env.PORT) || 8000;
+    const app = express();
+    app.disable('x-powered-by');
+    if (process.env.TRUST_PROXY !== undefined) {
+        const tp = process.env.TRUST_PROXY;
+        app.set('trust proxy', tp === 'true' ? 1 : (tp === 'false' ? false : (Number(tp) || tp)));
+    } else if (process.env.NODE_ENV === 'production' || isCloudflare) {
+        app.set('trust proxy', 1);
+    }
+    function getClientIp(req) {
+        if (process.env.TRUST_CLOUDFLARE === 'true' && typeof req.headers['cf-connecting-ip'] === 'string' && req.headers['cf-connecting-ip'].trim()) {
+            return req.headers['cf-connecting-ip'].trim();
+        }
+        return req.ip || '127.0.0.1';
+    }
+    const db = runtimeOpts.db || createDatabase();
 
-if (!fs.existsSync(uploadDir)) {
-    fs.mkdirSync(uploadDir, { recursive: true });
-}
+    const safeDir = typeof __dirname === 'string' ? __dirname : '/bundle';
+    const uploadDir = isCloudflare
+        ? '/tmp'
+        : (process.env.UPLOAD_DIR
+            ? path.resolve(process.env.UPLOAD_DIR)
+            : (process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR, 'uploads') : path.join(safeDir, 'uploads')));
+    const publicPath = path.join(safeDir, 'public');
+    const publicUploads = path.join(publicPath, 'uploads');
+    const publicAssets = path.join(publicPath, 'assets');
+
+    if (!isCloudflare && !fs.existsSync(uploadDir)) {
+        fs.mkdirSync(uploadDir, { recursive: true });
+    }
+
+    function sendAssetOrFile(res, localFilePath, assetUrlPath) {
+        if (isCloudflare) {
+            res.setHeader('X-VC-Serve-Asset', assetUrlPath);
+            return res.status(200).end();
+        }
+        return res.sendFile(localFilePath, { dotfiles: 'allow' });
+    }
 
 const DANGEROUS_EXTS = ['.exe', '.html', '.htm', '.js', '.mjs', '.cjs', '.php', '.sh', '.bat', '.cmd', '.vbs', '.py', '.msi', '.dll', '.com', '.svg', '.ps1'];
 const ALLOWED_UPLOAD_EXTS = ['.stl', '.ply', '.obj', '.pdf', '.png', '.jpg', '.jpeg', '.zip', '.o3c'];
@@ -309,6 +333,13 @@ function validateRequestFiles(req, res) {
             return false;
         }
     }
+    if (isCloudflare && files.length > 0 && typeof db.storeFileBlob === 'function') {
+        for (const f of files) {
+            const buf = fs.readFileSync(f.path);
+            db.storeFileBlob(f.filename, buf, f.mimetype || 'application/octet-stream');
+            try { fs.unlinkSync(f.path); } catch (e) {}
+        }
+    }
     return true;
 }
 
@@ -350,7 +381,9 @@ const upload = multer({
 // ==========================================
 // GLOBAL MIDDLEWARE: COMPRESSION, HEADERS, CORS, RATE LIMIT
 // ==========================================
-app.use(compression());
+if (!isCloudflare) {
+    app.use(compression());
+}
 
 const cleanPublicHost = process.env.PUBLIC_HOST ? process.env.PUBLIC_HOST.replace(/^https?:\/\//i, '').replace(/\/+$/, '').trim() : '';
 const ALLOWED_ORIGINS = new Set([
@@ -358,6 +391,7 @@ const ALLOWED_ORIGINS = new Set([
     `http://127.0.0.1:${PORT}`,
     'http://localhost:8000',
     'http://127.0.0.1:8000',
+    ...(isCloudflare ? ['https://velourcareortho.online', 'https://www.velourcareortho.online'] : []),
     ...(cleanPublicHost ? [`https://${cleanPublicHost}`] : []),
     ...(process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',').map(s => s.trim()).filter(Boolean) : [])
 ]);
@@ -428,7 +462,12 @@ function checkRateLimit(key, limit) {
     return rec.count <= limit;
 }
 
+let lastPruneAt = 0;
 app.use('/api', (req, res, next) => {
+    if (isCloudflare && Date.now() - lastPruneAt > 60000) {
+        lastPruneAt = Date.now();
+        pruneRuntimeState(lastPruneAt);
+    }
     const isSensitiveAuth = req.path === '/auth/login' || req.path === '/auth/forgot-password' || req.path === '/auth/reset-password' || req.path === '/auth/accept-invitation' || req.path.startsWith('/auth/portal/');
     const limit = isSensitiveAuth ? RATE_LIMIT_AUTH_MAX : RATE_LIMIT_MAX;
     const key = `${getClientIp(req)}:${isSensitiveAuth ? 'auth' : 'api'}`;
@@ -451,8 +490,7 @@ const MAX_FAILED_ATTEMPTS = 5;
 const SESSION_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 const SESSION_ABSOLUTE_TIMEOUT_MS = 12 * 60 * 60 * 1000;
 
-setInterval(() => {
-    const now = Date.now();
+function pruneRuntimeState(now = Date.now()) {
     try { db.pruneExpired(now); } catch (e) {}
     for (const [k, rec] of failedLoginAttempts.entries()) {
         if ((rec.lockedUntil && now >= rec.lockedUntil) || (!rec.lockedUntil && now - (rec.lastAttemptAt || 0) >= LOGIN_LOCKOUT_MS)) {
@@ -471,7 +509,10 @@ setInterval(() => {
     for (const [k, rec] of rateLimitBuckets.entries()) {
         if (now >= rec.resetAt) rateLimitBuckets.delete(k);
     }
-}, 60 * 1000).unref();
+}
+if (!isCloudflare) {
+    setInterval(() => pruneRuntimeState(), 60 * 1000).unref();
+}
 
 function checkBruteForce(identifier) {
     const rec = failedLoginAttempts.get(identifier);
@@ -826,15 +867,15 @@ app.get(['/simulation/:caseId', '/simulation', '/simulation.html'], (req, res) =
             return res.status(404).json({ message: 'Case not found.' });
         }
     }
-    res.sendFile(path.join(publicPath, 'simulation.html'), { dotfiles: 'allow' });
+    return sendAssetOrFile(res, path.join(publicPath, 'simulation.html'), '/simulation.html');
 });
 
 app.get(['/privacy-policy', '/privacy-policy.html'], (req, res) => {
-    res.sendFile(path.join(publicPath, 'privacy-policy.html'), { dotfiles: 'allow' });
+    return sendAssetOrFile(res, path.join(publicPath, 'privacy-policy.html'), '/privacy-policy.html');
 });
 
 app.get(['/terms-of-service', '/terms-of-service.html'], (req, res) => {
-    res.sendFile(path.join(publicPath, 'terms-of-service.html'), { dotfiles: 'allow' });
+    return sendAssetOrFile(res, path.join(publicPath, 'terms-of-service.html'), '/terms-of-service.html');
 });
 
 // ==========================================
@@ -923,7 +964,7 @@ app.post(['/api/auth/login', '/api/auth/portal/:tenantSlug/login'], async (req, 
 
     const isValid = user
         ? await verifyPasswordAsync(password, user.password_hash, user.password_salt)
-        : (await verifyPasswordAsync(password, DUMMY_HASH, DUMMY_SALT), false);
+        : (await verifyPasswordAsync(password, getDummyAuthPad().hash, getDummyAuthPad().salt), false);
     if (!user || !isValid) {
         recordFailedLogin(ipKey);
         if (acctKey) recordFailedLogin(acctKey);
@@ -1225,6 +1266,8 @@ function profileUpdateHandler(req, res) {
             }
         } else if (f.path && fs.existsSync(f.path)) {
             try { fs.unlinkSync(f.path); } catch (e) {}
+        } else if (isCloudflare && f.filename && typeof db.deleteFileBlob === 'function') {
+            db.deleteFileBlob(f.filename);
         }
     }
 
@@ -2558,6 +2601,9 @@ app.delete('/api/cases/:id/attachments/:attachmentId', ...requireCaseAccess('cre
         return res.status(403).json({ success: false, message: 'Forbidden: Only administrators or original uploader can delete attachments.' });
     }
     db.sqlite.prepare('DELETE FROM case_attachments WHERE id = ?').run(attId);
+    if (isCloudflare && typeof db.deleteFileBlob === 'function') {
+        db.deleteFileBlob(path.basename(att.disk_filename));
+    }
     const diskPath = path.join(uploadDir, path.basename(att.disk_filename));
     if (fs.existsSync(diskPath)) {
         try { fs.unlinkSync(diskPath); } catch (e) {}
@@ -2693,6 +2739,9 @@ app.delete('/api/cases/:caseId/step-files/:fileId', ...requireCaseAccess('create
     }
     db.sqlite.prepare('DELETE FROM step_files WHERE id = ?').run(fileId);
     if (row.disk_filename) {
+        if (isCloudflare && typeof db.deleteFileBlob === 'function') {
+            db.deleteFileBlob(path.basename(row.disk_filename));
+        }
         const diskPath = path.join(uploadDir, path.basename(row.disk_filename));
         if (fs.existsSync(diskPath)) {
             try { fs.unlinkSync(diskPath); } catch (e) {}
@@ -4753,13 +4802,25 @@ app.get('/api/audit-logs', requirePermission('view_audit_log', 'Forbidden: Audit
 
 app.post('/api/admin/backups/create', requirePermission('manage_users_roles', 'Forbidden: Super Administrator access required.'), (req, res) => {
     const { createBackup } = require('./scripts/backup.js');
-    const result = createBackup(db.exportSnapshot({ includeAuthSecrets: false }), db.getPortalSettingsObj());
+    const result = createBackup(db.exportSnapshot({ includeAuthSecrets: false }), db.getPortalSettingsObj(), { inMemoryOnly: isCloudflare });
+    if (isCloudflare && result.backupData) {
+        db.sqlite.prepare('INSERT OR REPLACE INTO stored_backups (filename, content_json, created_at) VALUES (?, ?, ?)')
+            .run(result.fileName, JSON.stringify(result.backupData), result.timestamp);
+        delete result.backupData;
+    }
     db.insertAuditLog({ user: req.user, action: 'BACKUP_CREATED', details: `Created backup archive ${result.fileName}`, ip: req.ip });
     res.json(result);
 });
 
 app.post('/api/admin/backups/restore', requirePermission('manage_users_roles', 'Forbidden: Super Administrator access required.'), (req, res) => {
     const { restoreBackup } = require('./scripts/restore.js');
+    if (isCloudflare) {
+        const latest = db.sqlite.prepare('SELECT filename, content_json FROM stored_backups ORDER BY filename DESC LIMIT 1').get();
+        if (!latest) return res.status(400).json({ message: 'No backup archives available to restore.' });
+        const result = restoreBackup(JSON.parse(latest.content_json), db);
+        db.insertAuditLog({ user: req.user, action: 'BACKUP_RESTORED', details: `Restored backup from ${result.restoredTimestamp}`, ip: req.ip });
+        return res.json(result);
+    }
     const { resolveBackupsDir } = require('./scripts/backup.js');
     const backupsDir = resolveBackupsDir();
     const files = fs.existsSync(backupsDir) ? fs.readdirSync(backupsDir).filter(f => f.endsWith('.json')).sort().reverse() : [];
@@ -4846,12 +4907,23 @@ app.get('/api/files/signed-download', (req, res) => {
     const safeName = path.basename(rec.filename);
     const filePath = path.join(uploadDir, safeName);
     const pubPath = path.join(publicUploads, safeName);
-    const target = fs.existsSync(filePath) ? filePath : (fs.existsSync(pubPath) ? pubPath : null);
-    if (!target) return res.status(404).json({ message: 'File not found on storage.' });
+    const blob = isCloudflare && typeof db.readFileBlob === 'function' ? db.readFileBlob(safeName) : null;
+    const isSampleAsset = PUBLIC_SAMPLE_UPLOADS.has(safeName);
+    const target = (!isCloudflare && fs.existsSync(filePath)) ? filePath : ((!isCloudflare && fs.existsSync(pubPath)) ? pubPath : null);
+    if (!target && !blob && !(isCloudflare && isSampleAsset)) {
+        return res.status(404).json({ message: 'File not found on storage.' });
+    }
 
     db.insertAuditLog({ user: { id: rec.userId, username: `user#${rec.userId}`, role_slug: 'verified' }, action: 'SIGNED_FILE_DOWNLOAD', resourceType: 'case', resourceId: rec.caseId, details: `Downloaded ${safeName}`, ip: req.ip });
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+    if (blob) {
+        res.type(blob.mimeType);
+        return res.send(blob.buffer);
+    }
+    if (isCloudflare && isSampleAsset) {
+        return sendAssetOrFile(res, pubPath, `/uploads/${safeName}`);
+    }
     res.download(target, safeName, { dotfiles: 'allow' });
 });
 
@@ -4872,23 +4944,48 @@ app.get('/uploads/:filename', (req, res) => {
     const ownership = db.findFileOwnership(safeName);
     const filePath = path.join(uploadDir, safeName);
     const pubPath = path.join(publicUploads, safeName);
+    const isSampleAsset = PUBLIC_SAMPLE_UPLOADS.has(safeName) || (!isCloudflare && fs.existsSync(pubPath));
+    let nonCaseAuthorized = false;
 
     if (ownership) {
         const caseRow = db.sqlite.prepare('SELECT * FROM cases WHERE id = ? AND is_archived = 0').get(ownership.case_id);
         if (!caseRow || !canAccessCase(req.user, db.mapCaseRow(caseRow), 'view_all_cases')) {
             return res.status(404).json({ message: 'File not found.' });
         }
-    } else if (!fs.existsSync(pubPath)) {
-        // Never serve unlinked files from runtime uploads/
-        return res.status(404).json({ message: 'File not found.' });
+    } else if (!isSampleAsset) {
+        const invRows = db.sqlite.prepare('SELECT * FROM invoices WHERE payment_proof_json IS NOT NULL').all();
+        const matchedInv = invRows.find(inv => {
+            const p = db.parseJson(inv.payment_proof_json, null);
+            return p && (p.filename === safeName || p.file_url === `/uploads/${safeName}`);
+        });
+        if (matchedInv && canAccessInvoice(req.user, matchedInv)) {
+            nonCaseAuthorized = true;
+        } else {
+            const avatarRow = db.sqlite.prepare('SELECT id FROM users WHERE profile_pic_url = ?').get(`/uploads/${safeName}`);
+            if (avatarRow) nonCaseAuthorized = true;
+        }
+        if (!nonCaseAuthorized) {
+            // Never serve unlinked files from runtime uploads/
+            return res.status(404).json({ message: 'File not found.' });
+        }
     }
 
-    const target = fs.existsSync(filePath) ? filePath : (fs.existsSync(pubPath) ? pubPath : null);
-    if (!target) return res.status(404).json({ message: 'File not found.' });
+    const blob = isCloudflare && typeof db.readFileBlob === 'function' ? db.readFileBlob(safeName) : null;
+    const target = (!isCloudflare && fs.existsSync(filePath)) ? filePath : ((!isCloudflare && fs.existsSync(pubPath)) ? pubPath : null);
+    if (!target && !blob && !(isCloudflare && PUBLIC_SAMPLE_UPLOADS.has(safeName))) {
+        return res.status(404).json({ message: 'File not found.' });
+    }
 
     db.insertAuditLog({ user: req.user, action: 'DOWNLOAD_FILE', resourceType: 'case', resourceId: ownership ? ownership.case_id : null, details: `Downloaded ${safeName}`, ip: req.ip });
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+    if (blob) {
+        res.type(blob.mimeType);
+        return res.send(blob.buffer);
+    }
+    if (isCloudflare && PUBLIC_SAMPLE_UPLOADS.has(safeName)) {
+        return sendAssetOrFile(res, pubPath, `/uploads/${safeName}`);
+    }
     res.sendFile(target, { dotfiles: 'allow' });
 });
 
@@ -4897,26 +4994,28 @@ app.get('/uploads/:filename', (req, res) => {
 // ==========================================
 let toothUpperPng = null;
 let toothLowerPng = null;
-try {
-    const pdeCss = fs.readFileSync(path.join(publicAssets, 'PlanDocumentEditor-BrVsAYuJ.css'), 'utf8');
-    const tooth5Matches = [...pdeCss.matchAll(/\.tooth5[^{]*\{[^}]*data:image\/png;base64,([A-Za-z0-9+/=]+)/g)];
-    if (tooth5Matches[0]) toothUpperPng = Buffer.from(tooth5Matches[0][1], 'base64');
-    if (tooth5Matches[1]) toothLowerPng = Buffer.from(tooth5Matches[1][1], 'base64');
-} catch (e) {}
+if (!isCloudflare) {
+    try {
+        const pdeCss = fs.readFileSync(path.join(publicAssets, 'PlanDocumentEditor-BrVsAYuJ.css'), 'utf8');
+        const tooth5Matches = [...pdeCss.matchAll(/\.tooth5[^{]*\{[^}]*data:image\/png;base64,([A-Za-z0-9+/=]+)/g)];
+        if (tooth5Matches[0]) toothUpperPng = Buffer.from(tooth5Matches[0][1], 'base64');
+        if (tooth5Matches[1]) toothLowerPng = Buffer.from(tooth5Matches[1][1], 'base64');
+    } catch (e) {}
+}
 
 app.get(['/assets/upper6-C5ObMAwt.png', '/assets/upper7-CtcT41Dj.png', '/assets/upper8-B5Yj-OMZ.png'], (req, res) => {
     if (toothUpperPng) return res.type('image/png').send(toothUpperPng);
-    res.sendFile(path.resolve(publicAssets, 'jaw-upper-D8nLedCp.png'), { dotfiles: 'allow' });
+    return sendAssetOrFile(res, path.resolve(publicAssets, 'jaw-upper-D8nLedCp.png'), '/assets/jaw-upper-D8nLedCp.png');
 });
 app.get(['/assets/lower6-CM-WYnnG.png', '/assets/lower7-64ktcKpW.png', '/assets/lower8-D8b4R0Bu.png'], (req, res) => {
     if (toothLowerPng) return res.type('image/png').send(toothLowerPng);
-    res.sendFile(path.resolve(publicAssets, 'jaw-lower-krjAroEx.png'), { dotfiles: 'allow' });
+    return sendAssetOrFile(res, path.resolve(publicAssets, 'jaw-lower-krjAroEx.png'), '/assets/jaw-lower-krjAroEx.png');
 });
 app.get(['/images/cover-pattern.png', '/images/modal-bg.png'], (req, res) => {
-    res.sendFile(path.resolve(publicAssets, 'chat-bg-pattern-Wh8Pe75p.png'), { dotfiles: 'allow' });
+    return sendAssetOrFile(res, path.resolve(publicAssets, 'chat-bg-pattern-Wh8Pe75p.png'), '/assets/chat-bg-pattern-Wh8Pe75p.png');
 });
 app.get('/favicon.ico', (req, res) => {
-    res.sendFile(path.resolve(publicPath, 'favicon.png'), { dotfiles: 'allow' });
+    return sendAssetOrFile(res, path.resolve(publicPath, 'favicon.png'), '/favicon.png');
 });
 app.get(['/package.json', '/Portal_Security_QA_Checklist.pdf'], (req, res) => {
     res.status(404).json({ message: 'Not found.' });
@@ -4924,28 +5023,30 @@ app.get(['/package.json', '/Portal_Security_QA_Checklist.pdf'], (req, res) => {
 
 app.get(['/assets/vc-connect-logo.png', '/assets/velourcare-logo.png'], (req, res) => {
     res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-    res.sendFile(path.resolve(publicAssets, 'vc-connect-logo-v2.png'), { dotfiles: 'allow' });
+    return sendAssetOrFile(res, path.resolve(publicAssets, 'vc-connect-logo-v2.png'), '/assets/vc-connect-logo-v2.png');
 });
 app.get(['/assets/vc-connect-square.png', '/assets/velourcare-square.png'], (req, res) => {
     res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-    res.sendFile(path.resolve(publicAssets, 'vc-connect-square-v2.png'), { dotfiles: 'allow' });
+    return sendAssetOrFile(res, path.resolve(publicAssets, 'vc-connect-square-v2.png'), '/assets/vc-connect-square-v2.png');
 });
 
-app.use('/assets', express.static(publicAssets, {
-    dotfiles: 'allow',
-    setHeaders: (res, filePath) => {
-        const base = path.basename(filePath);
-        if (/[.-][A-Za-z0-9_-]{8}\.(?:js|mjs|css|png|jpe?g|gif|svg|ico|webp|woff2?)$/i.test(base)) {
-            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-        } else if (/\.(?:png|jpe?g|gif|svg|ico|webp)$/i.test(base)) {
-            res.setHeader('Cache-Control', 'no-cache, must-revalidate');
-        } else {
-            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+if (!isCloudflare) {
+    app.use('/assets', express.static(publicAssets, {
+        dotfiles: 'allow',
+        setHeaders: (res, filePath) => {
+            const base = path.basename(filePath);
+            if (/[.-][A-Za-z0-9_-]{8}\.(?:js|mjs|css|png|jpe?g|gif|svg|ico|webp|woff2?)$/i.test(base)) {
+                res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+            } else if (/\.(?:png|jpe?g|gif|svg|ico|webp)$/i.test(base)) {
+                res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+            } else {
+                res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+            }
         }
-    }
-}));
+    }));
 
-app.use(express.static(publicPath, { maxAge: 0, dotfiles: 'allow' }));
+    app.use(express.static(publicPath, { maxAge: 0, dotfiles: 'allow' }));
+}
 
 app.get('/chat', (req, res, next) => {
     if (req.accepts('html') && !req.headers['accept']?.includes('application/json')) {
@@ -4979,7 +5080,7 @@ app.get(['/clients/:id', '/sub-clients/:id', '/vendors/:id'], (req, res, next) =
 const STATIC_EXT_RE = /\.(?:js|mjs|cjs|css|png|jpe?g|gif|svg|ico|webp|woff2?|ttf|eot|map|json|pdf|zip|stl|ply|obj|o3c|txt|xml|wasm)$/i;
 app.use((req, res) => {
     if (req.method === 'GET' && !req.path.startsWith('/api/') && !req.path.startsWith('/sanctum/') && !STATIC_EXT_RE.test(req.path) && req.accepts('html') && !req.headers['accept']?.includes('application/json')) {
-        return res.sendFile(path.join(publicPath, 'index.html'), { dotfiles: 'allow' });
+        return sendAssetOrFile(res, path.join(publicPath, 'index.html'), '/index.html');
     }
     res.status(404).json({ message: `Endpoint ${req.path} not found.` });
 });
@@ -5009,27 +5110,36 @@ app.use((err, req, res, next) => {
     });
 });
 
-const HOST = process.env.HOST || '0.0.0.0';
-const server = app.listen(PORT, HOST, () => {
-    console.log('=======================================================');
-    console.log('  VC CONNECT PORTAL IS RUNNING (SQLite Hardened Mode)  ');
-    console.log(`  Listen:     http://${HOST}:${PORT}                   `);
-    console.log(`  Database:   ${db.dbPath}                             `);
-    console.log(`  Uploads:    ${uploadDir}                             `);
-    console.log('=======================================================');
-});
-
-function gracefulShutdown(signal) {
-    console.log(`[${signal}] Shutting down gracefully and checkpointing SQLite WAL...`);
-    const forceTimer = setTimeout(() => process.exit(0), 5000);
-    forceTimer.unref();
-    server.close(() => {
-        try {
-            db.sqlite.exec('PRAGMA wal_checkpoint(TRUNCATE);');
-            db.sqlite.close();
-        } catch (e) {}
-        process.exit(0);
-    });
+    return { app, db, uploadDir };
 }
-process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
-process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+
+if (require.main === module) {
+    const PORT = Number(process.env.PORT) || 8000;
+    const HOST = process.env.HOST || '0.0.0.0';
+    const { app, db, uploadDir } = createApp();
+    const server = app.listen(PORT, HOST, () => {
+        console.log('=======================================================');
+        console.log('  VC CONNECT PORTAL IS RUNNING (SQLite Hardened Mode)  ');
+        console.log(`  Listen:     http://${HOST}:${PORT}                   `);
+        console.log(`  Database:   ${db.dbPath}                             `);
+        console.log(`  Uploads:    ${uploadDir}                             `);
+        console.log('=======================================================');
+    });
+
+    function gracefulShutdown(signal) {
+        console.log(`[${signal}] Shutting down gracefully and checkpointing SQLite WAL...`);
+        const forceTimer = setTimeout(() => process.exit(0), 5000);
+        forceTimer.unref();
+        server.close(() => {
+            try {
+                db.sqlite.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+                db.sqlite.close();
+            } catch (e) {}
+            process.exit(0);
+        });
+    }
+    process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+    process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+}
+
+module.exports = { createApp };

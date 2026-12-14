@@ -14,8 +14,10 @@ yarn-error.log*
 
 # Environment and OS
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.production.example
+.dev.vars
+.wrangler/
 .DS_Store
 Thumbs.db
 

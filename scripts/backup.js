@@ -7,10 +7,12 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
+const SAFE_DIR = typeof __dirname === 'string' ? __dirname : '/bundle';
+
 function resolveBackupsDir() {
     const dir = process.env.BACKUP_DIR
         ? path.resolve(process.env.BACKUP_DIR)
-        : (process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR, 'backups') : path.join(__dirname, '..', 'backups'));
+        : (process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR, 'backups') : path.join(SAFE_DIR, '..', 'backups'));
     if (!fs.existsSync(dir)) {
         fs.mkdirSync(dir, { recursive: true });
     }
@@ -20,7 +22,7 @@ function resolveBackupsDir() {
 function resolveUploadsDir() {
     return process.env.UPLOAD_DIR
         ? path.resolve(process.env.UPLOAD_DIR)
-        : (process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR, 'uploads') : path.join(__dirname, '..', 'uploads'));
+        : (process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR, 'uploads') : path.join(SAFE_DIR, '..', 'uploads'));
 }
 
 function sanitizeDatabasePayload(payload) {
@@ -51,19 +53,22 @@ function encryptPayload(obj, secretKey) {
     };
 }
 
-function createBackup(customPayload = null, portalConfigOverride = null) {
+function createBackup(customPayload = null, portalConfigOverride = null, options = {}) {
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const backupsDir = resolveBackupsDir();
+    const inMemoryOnly = Boolean(options && options.inMemoryOnly);
+    const backupsDir = inMemoryOnly ? '' : resolveBackupsDir();
     const backupFileName = `velourcare-backup-${timestamp}.json`;
-    const backupFilePath = path.join(backupsDir, backupFileName);
+    const backupFilePath = inMemoryOnly ? backupFileName : path.join(backupsDir, backupFileName);
     const tmpPath = backupFilePath + '.tmp';
 
-    const configPath = path.join(__dirname, '..', 'data', 'portal_config.json');
+    const configPath = path.join(SAFE_DIR, '..', 'data', 'portal_config.json');
     const uploadsPath = resolveUploadsDir();
 
     let portalConfig = portalConfigOverride || {};
     if (!portalConfigOverride && fs.existsSync(configPath)) {
         try { portalConfig = JSON.parse(fs.readFileSync(configPath, 'utf8')); } catch (e) {}
+    } else if (!portalConfigOverride) {
+        try { portalConfig = require('../data/portal_config.json'); } catch (e) {}
     }
 
     let snapshot = customPayload;
@@ -87,11 +92,13 @@ function createBackup(customPayload = null, portalConfigOverride = null) {
     });
 
     let fileInventory = [];
-    if (fs.existsSync(uploadsPath)) {
+    if (!inMemoryOnly && fs.existsSync(uploadsPath)) {
         fileInventory = fs.readdirSync(uploadsPath).filter(f => f !== '.gitkeep').map(file => {
             const stat = fs.statSync(path.join(uploadsPath, file));
             return { name: file, size: stat.size, mtime: stat.mtime };
         });
+    } else if (Array.isArray(options?.fileInventory)) {
+        fileInventory = options.fileInventory;
     }
 
     const encKey = process.env.BACKUP_ENCRYPTION_KEY;
@@ -109,6 +116,10 @@ function createBackup(customPayload = null, portalConfigOverride = null) {
     } else {
         backupData.auditLogs = auditLogs;
         backupData.database = safeDb;
+    }
+
+    if (inMemoryOnly) {
+        return { success: true, filePath: backupFileName, fileName: backupFileName, timestamp: backupData.timestamp, backupData };
     }
 
     fs.writeFileSync(tmpPath, JSON.stringify(backupData, null, 2), 'utf8');

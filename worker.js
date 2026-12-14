@@ -1,0 +1,183 @@
+import http from 'node:http';
+import { DurableObject } from 'cloudflare:workers';
+import { httpServerHandler } from 'cloudflare:node';
+import { createDatabase, createDoSqliteAdapter } from './db.js';
+import { createApp } from './server.js';
+
+const CSP_HEADER = "default-src 'self'; base-uri 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'self'; script-src 'self' https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' blob: ws: wss:;";
+const STATIC_EXT_RE = /\.(?:js|mjs|cjs|css|png|jpe?g|gif|svg|ico|webp|woff2?|ttf|eot|map|json|pdf|zip|stl|ply|obj|o3c|txt|xml|wasm)$/i;
+const HASHED_ASSET_RE = /[.-][A-Za-z0-9_-]{8}\.(?:js|mjs|css|png|jpe?g|gif|svg|ico|webp|woff2?)$/i;
+
+const EDGE_ASSET_REWRITES = new Map([
+  ['/assets/vc-connect-logo.png', '/assets/vc-connect-logo-v2.png'],
+  ['/assets/velourcare-logo.png', '/assets/vc-connect-logo-v2.png'],
+  ['/assets/vc-connect-square.png', '/assets/vc-connect-square-v2.png'],
+  ['/assets/velourcare-square.png', '/assets/vc-connect-square-v2.png'],
+  ['/assets/upper6-C5ObMAwt.png', '/assets/jaw-upper-D8nLedCp.png'],
+  ['/assets/upper7-CtcT41Dj.png', '/assets/jaw-upper-D8nLedCp.png'],
+  ['/assets/upper8-B5Yj-OMZ.png', '/assets/jaw-upper-D8nLedCp.png'],
+  ['/assets/lower6-CM-WYnnG.png', '/assets/jaw-lower-krjAroEx.png'],
+  ['/assets/lower7-64ktcKpW.png', '/assets/jaw-lower-krjAroEx.png'],
+  ['/assets/lower8-D8b4R0Bu.png', '/assets/jaw-lower-krjAroEx.png'],
+  ['/images/cover-pattern.png', '/assets/chat-bg-pattern-Wh8Pe75p.png'],
+  ['/images/modal-bg.png', '/assets/chat-bg-pattern-Wh8Pe75p.png'],
+  ['/favicon.ico', '/favicon.png'],
+  ['/privacy-policy', '/privacy-policy.html'],
+  ['/privacy-policy.html', '/privacy-policy.html'],
+  ['/terms-of-service', '/terms-of-service.html'],
+  ['/terms-of-service.html', '/terms-of-service.html']
+]);
+
+function syncEnvVars(env) {
+  if (!env || typeof env !== 'object') return;
+  for (const key of [
+    'NODE_ENV',
+    'PUBLIC_HOST',
+    'ALLOWED_ORIGINS',
+    'TRUST_CLOUDFLARE',
+    'SEED_DEFAULT_PASSWORD',
+    'BACKUP_ENCRYPTION_KEY',
+    'STRIPE_SECRET_KEY',
+    'STRIPE_WEBHOOK_SECRET'
+  ]) {
+    if (typeof env[key] === 'string' && env[key].length > 0) {
+      process.env[key] = env[key];
+    }
+  }
+}
+
+function applySecurityHeaders(headers) {
+  if (!headers.has('X-Content-Type-Options')) headers.set('X-Content-Type-Options', 'nosniff');
+  if (!headers.has('X-Frame-Options')) headers.set('X-Frame-Options', 'SAMEORIGIN');
+  if (!headers.has('Strict-Transport-Security')) headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  if (!headers.has('Referrer-Policy')) headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
+  if (!headers.has('Content-Security-Policy')) headers.set('Content-Security-Policy', CSP_HEADER);
+}
+
+function wantsHtml(request) {
+  const accept = request.headers.get('accept') || '';
+  return accept.includes('text/html') && !accept.includes('application/json');
+}
+
+async function serveEdgeAsset(env, requestUrl, assetPath, { cacheControl = null, extraHeaders = null } = {}) {
+  const targetUrl = new URL(assetPath, requestUrl);
+  const assetRes = await env.ASSETS.fetch(new Request(targetUrl.toString(), { method: 'GET' }));
+  const headers = new Headers(assetRes.headers);
+  applySecurityHeaders(headers);
+  if (cacheControl) headers.set('Cache-Control', cacheControl);
+  if (extraHeaders) {
+    for (const [k, v] of extraHeaders.entries()) {
+      const lower = k.toLowerCase();
+      if (lower !== 'x-vc-serve-asset' && lower !== 'content-length') {
+        headers.set(k, v);
+      }
+    }
+  }
+  return new Response(assetRes.body, { status: assetRes.status, headers });
+}
+
+export class VcConnectDurableObject extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.ctx = ctx;
+    this.env = env;
+    this.handler = null;
+    this.readyPromise = null;
+  }
+
+  ensureReady() {
+    if (!this.readyPromise) {
+      this.readyPromise = this.ctx.blockConcurrencyWhile(async () => {
+        globalThis.__VC_CLOUDFLARE_RUNTIME = true;
+        syncEnvVars(this.env);
+        const db = createDatabase('cloudflare-do-sqlite', {
+          customSqlite: createDoSqliteAdapter(this.ctx.storage.sql),
+          transactionSync: fn => this.ctx.storage.transactionSync(fn)
+        });
+        const { app } = createApp({ db, isCloudflare: true });
+        const server = http.createServer(app);
+        this.handler = httpServerHandler(server);
+      }).catch(err => {
+        this.readyPromise = null;
+        throw err;
+      });
+    }
+    return this.readyPromise;
+  }
+
+  async fetch(request) {
+    syncEnvVars(this.env);
+    await this.ensureReady();
+    return this.handler.fetch(request, this.env, this.ctx);
+  }
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const pathname = url.pathname;
+
+    if (url.hostname === 'www.velourcareortho.online') {
+      return Response.redirect(`https://velourcareortho.online${pathname}${url.search}`, 301);
+    }
+
+    if (pathname === '/package.json' || pathname === '/Portal_Security_QA_Checklist.pdf') {
+      const headers = new Headers({ 'Content-Type': 'application/json' });
+      applySecurityHeaders(headers);
+      return new Response(JSON.stringify({ message: 'Not found.' }), { status: 404, headers });
+    }
+
+    if (request.method === 'GET' && wantsHtml(request)) {
+      if (pathname === '/chat') return Response.redirect(new URL('/messages', url).toString(), 302);
+      if (pathname === '/cases/create') return Response.redirect(new URL('/cases', url).toString(), 302);
+      const portalMatch = pathname.match(/^\/portal\/([^/]+)\/login\/?$/);
+      if (portalMatch) {
+        const slug = portalMatch[1].replace(/[^a-zA-Z0-9_-]/g, '');
+        return Response.redirect(new URL(slug ? `/${slug}/login` : '/login', url).toString(), 302);
+      }
+      if (/^\/(?:clients|sub-clients|vendors)\/[^/]+$/.test(pathname)) {
+        return Response.redirect(new URL(`${pathname}/edit`, url).toString(), 302);
+      }
+    }
+
+    const isDynamicOrProtected =
+      pathname.startsWith('/api/') ||
+      pathname.startsWith('/sanctum/') ||
+      pathname.startsWith('/broadcasting/') ||
+      pathname.startsWith('/uploads/') ||
+      pathname === '/simulation' ||
+      pathname === '/simulation.html' ||
+      pathname.startsWith('/simulation/');
+
+    if (!isDynamicOrProtected && request.method === 'GET') {
+      if (EDGE_ASSET_REWRITES.has(pathname)) {
+        const mapped = EDGE_ASSET_REWRITES.get(pathname);
+        const noCacheLogo = /^\/assets\/(?:vc-connect|velourcare)-/.test(pathname);
+        return serveEdgeAsset(env, url, mapped, {
+          cacheControl: noCacheLogo ? 'no-cache, no-store, must-revalidate' : null
+        });
+      }
+      if (pathname.startsWith('/assets/')) {
+        const base = pathname.split('/').pop() || '';
+        const cacheControl = HASHED_ASSET_RE.test(base)
+          ? 'public, max-age=31536000, immutable'
+          : (/\.(?:png|jpe?g|gif|svg|ico|webp)$/i.test(base) ? 'no-cache, must-revalidate' : 'public, max-age=31536000, immutable');
+        return serveEdgeAsset(env, url, pathname, { cacheControl });
+      }
+      if (/^\/(?:favicon(?:-16x16|-32x32)?\.png|apple-touch-icon\.png|site\.webmanifest)$/.test(pathname)) {
+        return serveEdgeAsset(env, url, pathname);
+      }
+      if (!STATIC_EXT_RE.test(pathname) && wantsHtml(request)) {
+        return serveEdgeAsset(env, url, '/index.html', { cacheControl: 'no-cache' });
+      }
+    }
+
+    const stub = env.VC_PORTAL_DO.get(env.VC_PORTAL_DO.idFromName('velourcare-primary'));
+    const doRes = await stub.fetch(request);
+    const assetPath = doRes.headers.get('X-VC-Serve-Asset');
+    if (assetPath) {
+      return serveEdgeAsset(env, url, assetPath, { extraHeaders: doRes.headers });
+    }
+    return doRes;
+  }
+};
