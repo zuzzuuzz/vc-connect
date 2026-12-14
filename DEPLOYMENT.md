@@ -3,7 +3,8 @@
 ## Active Live Production Setup (100% Cloudflare — `https://velourcareortho.online`)
 VC Connect runs natively inside a single Cloudflare account using:
 - **Cloudflare Workers Static Assets (`./public`):** Serves edge CDN bundles (`/assets/*`, SPA HTML, legal pages) with CSP/HSTS headers, while `run_worker_first: true` protects `/uploads/*` and `/simulation*`.
-- **Cloudflare Durable Objects SQLite (`VcConnectDurableObject` via `worker.js` + `wrangler.jsonc`):** Runs Express 5 (`cloudflare:node` `httpServerHandler`) backed by durable `ctx.storage.sql` SQLite tables + chunked binary blob storage (`stored_files`, `stored_file_chunks`) and AES-256-GCM encrypted backups (`stored_backups`).
+- **Cloudflare R2 Object Storage (`vc-connect-uploads`, binding `UPLOADS_BUCKET`):** Stores all clinical `.stl`, `.ply`, `.obj`, `.o3c`, `.zip`, `.pdf`, and photo uploads under `uploads/<filename>` plus AES-256-GCM encrypted backups under `backups/<filename>`, streamed privately after session/BOLA authorization (`X-VC-Serve-R2`).
+- **Cloudflare D1 Managed SQL Database (`vc-connect-db`, binding `D1_DB`, ID `5a29705c-1e69-4144-bf03-926c43c1d001`) + Durable Objects SQLite (`VcConnectDurableObject`):** Express 5 runs ACID transactions locally in `ctx.storage.sql` and asynchronously replicates committed relational writes to managed Cloudflare D1 (inspectable directly in the Cloudflare Dashboard with Time Travel PITR).
 - **Custom Domains:** `velourcareortho.online` (canonical) and `www.velourcareortho.online` (`301` redirect to root).
 
 ### Redeploying Live Updates to Cloudflare

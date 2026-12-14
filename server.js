@@ -207,6 +207,9 @@ function calculateInvoiceTotalsServerSide(rawItems, discountPercent = 0, taxRate
 // ==========================================
 function createApp(runtimeOpts = {}) {
     const isCloudflare = Boolean(runtimeOpts.isCloudflare || globalThis.__VC_CLOUDFLARE_RUNTIME);
+    const r2Bucket = runtimeOpts.r2Bucket || null;
+    const d1Db = runtimeOpts.d1Db || null;
+    const waitUntil = runtimeOpts.waitUntil || (p => Promise.resolve(p).catch(() => {}));
     const PORT = Number(process.env.PORT) || 8000;
     const app = express();
     app.disable('x-powered-by');
@@ -318,7 +321,7 @@ function cleanupUploadedFiles(req) {
     }
 }
 
-function validateRequestFiles(req, res) {
+async function validateRequestFiles(req, res) {
     const files = [];
     if (req.file) files.push(req.file);
     if (Array.isArray(req.files)) files.push(...req.files);
@@ -333,10 +336,22 @@ function validateRequestFiles(req, res) {
             return false;
         }
     }
-    if (isCloudflare && files.length > 0 && typeof db.storeFileBlob === 'function') {
+    if (isCloudflare && files.length > 0) {
         for (const f of files) {
             const buf = fs.readFileSync(f.path);
-            db.storeFileBlob(f.filename, buf, f.mimetype || 'application/octet-stream');
+            const mime = f.mimetype || 'application/octet-stream';
+            if (r2Bucket) {
+                await r2Bucket.put(
+                    `uploads/${f.filename}`,
+                    new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
+                    { httpMetadata: { contentType: mime }, customMetadata: { originalName: sanitizeFileName(f.originalname) } }
+                );
+                if (typeof db.recordStoredFileMeta === 'function') {
+                    db.recordStoredFileMeta(f.filename, mime, buf.byteLength);
+                }
+            } else if (typeof db.storeFileBlob === 'function') {
+                db.storeFileBlob(f.filename, buf, mime);
+            }
             try { fs.unlinkSync(f.path); } catch (e) {}
         }
     }
@@ -1226,8 +1241,8 @@ app.get('/api/profile', requireAuth, (req, res) => {
     res.json({ data: buildProfilePayload(req.user) });
 });
 
-function profileUpdateHandler(req, res) {
-    if (!validateRequestFiles(req, res)) return;
+async function profileUpdateHandler(req, res) {
+    if (!(await validateRequestFiles(req, res))) return;
     const body = req.body || {};
     const updates = {};
     if (typeof body.first_name === 'string') updates.first_name = sanitizeText(body.first_name.trim()).slice(0, 80);
@@ -1266,8 +1281,9 @@ function profileUpdateHandler(req, res) {
             }
         } else if (f.path && fs.existsSync(f.path)) {
             try { fs.unlinkSync(f.path); } catch (e) {}
-        } else if (isCloudflare && f.filename && typeof db.deleteFileBlob === 'function') {
-            db.deleteFileBlob(f.filename);
+        } else if (isCloudflare && f.filename) {
+            if (r2Bucket) waitUntil(r2Bucket.delete(`uploads/${path.basename(f.filename)}`));
+            if (typeof db.deleteFileBlob === 'function') db.deleteFileBlob(f.filename);
         }
     }
 
@@ -2157,8 +2173,8 @@ app.get('/api/cases/verify-parent-case', requireAuth, (req, res) => {
     res.json({ valid: true, parent_case_id: found.case_id });
 });
 
-app.post('/api/cases/store-in-pipeline', requirePermission('create_cases', 'Forbidden: You do not have permission to create cases.'), upload.any(), (req, res) => {
-    if (!validateRequestFiles(req, res)) return;
+app.post('/api/cases/store-in-pipeline', requirePermission('create_cases', 'Forbidden: You do not have permission to create cases.'), upload.any(), async (req, res) => {
+    if (!(await validateRequestFiles(req, res))) return;
     const body = req.body || {};
     const rawPatientName = body.patient_name || body.patient?.name;
     if (!rawPatientName || typeof rawPatientName !== 'string' || !rawPatientName.trim() || rawPatientName.length > 200) {
@@ -2361,8 +2377,8 @@ app.get('/api/cases/:id', ...requireCaseAccess('view_all_cases'), (req, res) => 
     });
 });
 
-function handleUpdateCase(req, res) {
-    if (!validateRequestFiles(req, res)) return;
+async function handleUpdateCase(req, res) {
+    if (!(await validateRequestFiles(req, res))) return;
     const found = req.caseRow;
     const body = req.body || {};
 
@@ -2571,12 +2587,12 @@ function updateDraftHandler(req, res) {
 app.post('/api/cases/:id/update-draft-pipeline', ...requireCaseAccess('create_edit_case'), updateDraftHandler);
 app.post('/api/cases/:id/update-draft', ...requireCaseAccess('create_edit_case'), updateDraftHandler);
 
-app.post('/api/cases/:id/attachments', ...requireCaseAccess('upload_scans_photos'), upload.any(), (req, res) => {
+app.post('/api/cases/:id/attachments', ...requireCaseAccess('upload_scans_photos'), upload.any(), async (req, res) => {
     const files = Array.isArray(req.files) ? req.files : (req.file ? [req.file] : []);
     if (files.length === 0) {
         return res.status(400).json({ success: false, message: 'Attachment file is required.' });
     }
-    if (!validateRequestFiles(req, res)) return;
+    if (!(await validateRequestFiles(req, res))) return;
     const nowStr = formatClinicDateTime();
     const ins = db.sqlite.prepare(`
         INSERT INTO case_attachments (case_id, client_id, uploader_id, disk_filename, original_name, file_url, file_size, mime_type, created_at)
@@ -2601,8 +2617,10 @@ app.delete('/api/cases/:id/attachments/:attachmentId', ...requireCaseAccess('cre
         return res.status(403).json({ success: false, message: 'Forbidden: Only administrators or original uploader can delete attachments.' });
     }
     db.sqlite.prepare('DELETE FROM case_attachments WHERE id = ?').run(attId);
-    if (isCloudflare && typeof db.deleteFileBlob === 'function') {
-        db.deleteFileBlob(path.basename(att.disk_filename));
+    if (isCloudflare) {
+        const safeAttName = path.basename(att.disk_filename);
+        if (r2Bucket) waitUntil(r2Bucket.delete(`uploads/${safeAttName}`));
+        if (typeof db.deleteFileBlob === 'function') db.deleteFileBlob(safeAttName);
     }
     const diskPath = path.join(uploadDir, path.basename(att.disk_filename));
     if (fs.existsSync(diskPath)) {
@@ -2649,11 +2667,11 @@ app.get('/api/cases/:id/step-files', ...requireCaseAccess('view_all_cases'), (re
     res.json({ data: rows.map(db.mapStepFileRow) });
 });
 
-app.post('/api/cases/:id/step-files', ...requireCaseAccess('upload_scans_photos'), upload.single('zip_file'), (req, res) => {
+app.post('/api/cases/:id/step-files', ...requireCaseAccess('upload_scans_photos'), upload.single('zip_file'), async (req, res) => {
     if (!req.file) {
         return res.status(400).json({ success: false, message: "A valid zip/medical model file (.zip, .stl, .ply, .o3c) is required in the 'zip_file' field." });
     }
-    if (!validateRequestFiles(req, res)) return;
+    if (!(await validateRequestFiles(req, res))) return;
     const nowStr = formatClinicDateTime();
     const safeOrig = sanitizeFileName(req.file.originalname);
     const statusJson = JSON.stringify({ value: 'client-review-pending', label: 'Pending Review', color: 'info' });
@@ -2671,8 +2689,8 @@ app.post('/api/cases/:id/step-files', ...requireCaseAccess('upload_scans_photos'
     res.json({ success: true, message: 'Step file uploaded successfully', data: created });
 });
 
-function updateStepFileHandler(req, res) {
-    if (!validateRequestFiles(req, res)) return;
+async function updateStepFileHandler(req, res) {
+    if (!(await validateRequestFiles(req, res))) return;
     const fileId = parseInt(req.params.fileId, 10);
     const row = db.sqlite.prepare('SELECT * FROM step_files WHERE id = ? AND case_id = ?').get(fileId, req.caseRow.id);
     if (!row) {
@@ -2739,8 +2757,10 @@ app.delete('/api/cases/:caseId/step-files/:fileId', ...requireCaseAccess('create
     }
     db.sqlite.prepare('DELETE FROM step_files WHERE id = ?').run(fileId);
     if (row.disk_filename) {
-        if (isCloudflare && typeof db.deleteFileBlob === 'function') {
-            db.deleteFileBlob(path.basename(row.disk_filename));
+        if (isCloudflare) {
+            const safeStepName = path.basename(row.disk_filename);
+            if (r2Bucket) waitUntil(r2Bucket.delete(`uploads/${safeStepName}`));
+            if (typeof db.deleteFileBlob === 'function') db.deleteFileBlob(safeStepName);
         }
         const diskPath = path.join(uploadDir, path.basename(row.disk_filename));
         if (fs.existsSync(diskPath)) {
@@ -2832,12 +2852,12 @@ app.get('/api/cases/:id/comments', ...requireCaseAccess('view_all_cases'), (req,
     });
 });
 
-app.post('/api/cases/:id/comments', ...requireCaseAccess('view_all_cases'), upload.any(), (req, res) => {
+app.post('/api/cases/:id/comments', ...requireCaseAccess('view_all_cases'), upload.any(), async (req, res) => {
     if (Array.isArray(req.files) && req.files.length > 0 && !canAccessCase(req.user, req.caseRow, 'upload_scans_photos')) {
         cleanupUploadedFiles(req);
         return res.status(403).json({ success: false, message: 'Forbidden: Your role cannot upload attachments in case comments.' });
     }
-    if (!validateRequestFiles(req, res)) return;
+    if (!(await validateRequestFiles(req, res))) return;
     const rawContent = scalarStr(req.body?.content, 50000, 'Comment submitted.');
     if (rawContent === null) {
         cleanupUploadedFiles(req);
@@ -2895,8 +2915,8 @@ app.post('/api/cases/:id/comments', ...requireCaseAccess('view_all_cases'), uplo
     res.status(201).json({ data: comment, message: 'Comment added successfully' });
 });
 
-app.post('/api/cases/:id/comments/:commentId', ...requireCaseAccess('view_all_cases'), upload.any(), (req, res) => {
-    if (!validateRequestFiles(req, res)) return;
+app.post('/api/cases/:id/comments/:commentId', ...requireCaseAccess('view_all_cases'), upload.any(), async (req, res) => {
+    if (!(await validateRequestFiles(req, res))) return;
     const cId = parseInt(req.params.commentId, 10);
     const existing = db.sqlite.prepare('SELECT * FROM case_comments WHERE id = ? AND case_id = ?').get(cId, req.caseRow.id);
     if (!existing) {
@@ -3095,8 +3115,8 @@ app.get('/api/cases/:id/treatment-plans', ...requireCaseAccess('view_all_cases')
     res.json({ data: plans });
 });
 
-app.post('/api/cases/:id/treatment-plans', ...requireCaseAccess('create_edit_case'), upload.any(), (req, res) => {
-    if (!validateRequestFiles(req, res)) return;
+app.post('/api/cases/:id/treatment-plans', ...requireCaseAccess('create_edit_case'), upload.any(), async (req, res) => {
+    if (!(await validateRequestFiles(req, res))) return;
     const body = req.body || {};
     const title = sanitizeText(String(body.title || `Plan - Case ${req.caseRow.case_id}`).trim()) || `Plan - Case ${req.caseRow.case_id}`;
     const upper = Math.max(0, parseInt(body.upper_aligner_count ?? req.caseRow.upper_aligners ?? 0, 10) || 0);
@@ -3116,8 +3136,8 @@ app.post('/api/cases/:id/treatment-plans', ...requireCaseAccess('create_edit_cas
     res.status(201).json({ success: true, message: 'Treatment plan created successfully', data: created });
 });
 
-function updateTreatmentPlanHandler(req, res) {
-    if (!validateRequestFiles(req, res)) return;
+async function updateTreatmentPlanHandler(req, res) {
+    if (!(await validateRequestFiles(req, res))) return;
     const planId = parseInt(req.params.planId, 10);
     const row = db.sqlite.prepare('SELECT * FROM treatment_plans WHERE id = ? AND case_id = ?').get(planId, req.caseRow.id);
     if (!row) {
@@ -3212,9 +3232,9 @@ app.put('/api/cases/:caseId/treatment-plans/:planId/document', ...requireCaseAcc
     });
 });
 
-app.post('/api/cases/:caseId/treatment-plans/:planId/document/import-zip', ...requireCaseAccess('create_edit_case', 'caseId'), upload.single('ipr_chart_zip'), (req, res) => {
+app.post('/api/cases/:caseId/treatment-plans/:planId/document/import-zip', ...requireCaseAccess('create_edit_case', 'caseId'), upload.single('ipr_chart_zip'), async (req, res) => {
     if (!req.file) return res.status(400).json({ success: false, message: 'ZIP file is required.' });
-    if (!validateRequestFiles(req, res)) return;
+    if (!(await validateRequestFiles(req, res))) return;
     const planId = parseInt(req.params.planId, 10);
     const planRow = db.sqlite.prepare('SELECT * FROM treatment_plans WHERE id = ? AND case_id = ?').get(planId, req.caseRow.id);
     if (!planRow) {
@@ -3226,8 +3246,8 @@ app.post('/api/cases/:caseId/treatment-plans/:planId/document/import-zip', ...re
     res.json({ success: true, message: 'IPR archive imported successfully', data: { plan_document_data: db.parseJson(planRow.plan_document_json, {}), ipr_chart_file_url: planRow.ipr_chart_file_url, zip_file_url: zipUrl } });
 });
 
-app.post('/api/cases/:caseId/treatment-plans/:planId/document', ...requireCaseAccess('create_edit_case', 'caseId'), upload.any(), (req, res) => {
-    if (!validateRequestFiles(req, res)) return;
+app.post('/api/cases/:caseId/treatment-plans/:planId/document', ...requireCaseAccess('create_edit_case', 'caseId'), upload.any(), async (req, res) => {
+    if (!(await validateRequestFiles(req, res))) return;
     const planId = parseInt(req.params.planId, 10);
     const planRow = db.sqlite.prepare('SELECT * FROM treatment_plans WHERE id = ? AND case_id = ?').get(planId, req.caseRow.id);
     if (!planRow) {
@@ -3471,7 +3491,7 @@ app.get('/api/clients/:id', requireAuth, (req, res) => {
 });
 
 app.post('/api/clients', requirePermission('manage_users_roles'), upload.any(), async (req, res) => {
-    if (!validateRequestFiles(req, res)) return;
+    if (!(await validateRequestFiles(req, res))) return;
     const body = req.body || {};
     if (!isPlainScalar(body.name) || !isPlainScalar(body.client_name) || !isPlainScalar(body.case_id_prefix) ||
         !isPlainScalar(body.is_manufacturing_active) || !isPlainScalar(body.is_express_delivery_active) || !isPlainScalar(body.is_sub_clients_allowed)) {
@@ -3543,8 +3563,8 @@ function requireClientAccess(req, res, next) {
     return next();
 }
 
-function updateClientHandler(req, res) {
-    if (!validateRequestFiles(req, res)) return;
+async function updateClientHandler(req, res) {
+    if (!(await validateRequestFiles(req, res))) return;
     const clientId = parseInt(req.params.id, 10);
     if (!canEditClient(req.user, clientId)) {
         cleanupUploadedFiles(req);
@@ -4275,9 +4295,9 @@ app.post('/api/invoices/:id/submit-payment-proof', requireAuth, (req, res, next)
     if (!inv || !canAccessInvoice(req.user, inv)) return res.status(404).json({ success: false, message: 'Invoice not found.' });
     req.invoiceRow = inv;
     next();
-}, upload.single('payment_proof'), (req, res) => {
+}, upload.single('payment_proof'), async (req, res) => {
     if (!req.file) return res.status(400).json({ success: false, message: 'Payment proof file is required.' });
-    if (!validateRequestFiles(req, res)) return;
+    if (!(await validateRequestFiles(req, res))) return;
     const proof = { filename: req.file.filename, file_url: `/uploads/${req.file.filename}`, original_name: sanitizeFileName(req.file.originalname), submitted_by: req.user.id, submitted_at: formatClinicDateTime(), status: 'pending', status_label: 'Pending Confirmation' };
     db.sqlite.prepare("UPDATE invoices SET payment_proof_json = ?, document_status = 'payment_submitted', document_status_label = 'Payment Submitted', payment_status = CASE WHEN payment_status = 'failed' THEN 'unpaid' ELSE payment_status END WHERE id = ?")
         .run(JSON.stringify(proof), req.invoiceRow.id);
@@ -4326,8 +4346,8 @@ app.get('/api/vendors/:id', requireAuth, (req, res) => {
     res.json({ data: { id: v.id, name: v.name, email: v.email, phone: v.phone, status: db.parseJson(v.status_json, {}), services: db.parseJson(v.services_json, []) } });
 });
 
-app.post('/api/vendors', requirePermission('manage_users_roles'), upload.single('logo'), (req, res) => {
-    if (!validateRequestFiles(req, res)) return;
+app.post('/api/vendors', requirePermission('manage_users_roles'), upload.single('logo'), async (req, res) => {
+    if (!(await validateRequestFiles(req, res))) return;
     const rawName = scalarStr(req.body?.vendor_name ?? req.body?.name, 200, '');
     if (rawName === null || !rawName.trim()) {
         cleanupUploadedFiles(req);
@@ -4342,8 +4362,8 @@ app.post('/api/vendors', requirePermission('manage_users_roles'), upload.single(
     res.json({ success: true, message: 'Vendor created successfully', data: { id: Number(ins.lastInsertRowid), name, email, phone, ...extra } });
 });
 
-function updateVendorHandler(req, res) {
-    if (!validateRequestFiles(req, res)) return;
+async function updateVendorHandler(req, res) {
+    if (!(await validateRequestFiles(req, res))) return;
     const id = parseInt(req.params.id, 10);
     const v = db.sqlite.prepare('SELECT * FROM vendors WHERE id = ?').get(id);
     if (!v) {
@@ -4619,8 +4639,8 @@ app.get('/api/patients/:id', ...requireCaseAccess('view_all_cases'), (req, res) 
     });
 });
 
-function updatePatientHandler(req, res) {
-    if (!validateRequestFiles(req, res)) return;
+async function updatePatientHandler(req, res) {
+    if (!(await validateRequestFiles(req, res))) return;
     const c = req.caseRow;
     const body = req.body || {};
     const name = body.name !== undefined ? sanitizeText(String(body.name)) : c.patient_name;
@@ -4800,24 +4820,48 @@ app.get('/api/audit-logs', requirePermission('view_audit_log', 'Forbidden: Audit
     res.json({ success: true, total, current_page: page, per_page: perPage, data: rows });
 });
 
-app.post('/api/admin/backups/create', requirePermission('manage_users_roles', 'Forbidden: Super Administrator access required.'), (req, res) => {
+app.post('/api/admin/backups/create', requirePermission('manage_users_roles', 'Forbidden: Super Administrator access required.'), async (req, res) => {
     const { createBackup } = require('./scripts/backup.js');
-    const result = createBackup(db.exportSnapshot({ includeAuthSecrets: false }), db.getPortalSettingsObj(), { inMemoryOnly: isCloudflare });
+    const cfInventory = isCloudflare
+        ? db.sqlite.prepare('SELECT filename AS name, total_size AS size, created_at AS mtime FROM stored_files ORDER BY created_at DESC').all()
+        : undefined;
+    const result = createBackup(db.exportSnapshot({ includeAuthSecrets: false }), db.getPortalSettingsObj(), {
+        inMemoryOnly: isCloudflare,
+        fileInventory: cfInventory
+    });
     if (isCloudflare && result.backupData) {
+        const jsonStr = JSON.stringify(result.backupData);
         db.sqlite.prepare('INSERT OR REPLACE INTO stored_backups (filename, content_json, created_at) VALUES (?, ?, ?)')
-            .run(result.fileName, JSON.stringify(result.backupData), result.timestamp);
+            .run(result.fileName, jsonStr, result.timestamp);
+        if (r2Bucket) {
+            await r2Bucket.put(`backups/${result.fileName}`, jsonStr, {
+                httpMetadata: { contentType: 'application/json' }
+            });
+            result.r2Key = `backups/${result.fileName}`;
+        }
         delete result.backupData;
     }
     db.insertAuditLog({ user: req.user, action: 'BACKUP_CREATED', details: `Created backup archive ${result.fileName}`, ip: req.ip });
     res.json(result);
 });
 
-app.post('/api/admin/backups/restore', requirePermission('manage_users_roles', 'Forbidden: Super Administrator access required.'), (req, res) => {
+app.post('/api/admin/backups/restore', requirePermission('manage_users_roles', 'Forbidden: Super Administrator access required.'), async (req, res) => {
     const { restoreBackup } = require('./scripts/restore.js');
     if (isCloudflare) {
+        let backupPayload = null;
         const latest = db.sqlite.prepare('SELECT filename, content_json FROM stored_backups ORDER BY filename DESC LIMIT 1').get();
-        if (!latest) return res.status(400).json({ message: 'No backup archives available to restore.' });
-        const result = restoreBackup(JSON.parse(latest.content_json), db);
+        if (latest) {
+            backupPayload = JSON.parse(latest.content_json);
+        } else if (r2Bucket) {
+            const listed = await r2Bucket.list({ prefix: 'backups/', limit: 100 });
+            const keys = (listed.objects || []).map(o => o.key).filter(k => k.endsWith('.json')).sort().reverse();
+            if (keys.length > 0) {
+                const obj = await r2Bucket.get(keys[0]);
+                if (obj) backupPayload = JSON.parse(await obj.text());
+            }
+        }
+        if (!backupPayload) return res.status(400).json({ message: 'No backup archives available to restore.' });
+        const result = restoreBackup(backupPayload, db);
         db.insertAuditLog({ user: req.user, action: 'BACKUP_RESTORED', details: `Restored backup from ${result.restoredTimestamp}`, ip: req.ip });
         return res.json(result);
     }
@@ -4828,6 +4872,19 @@ app.post('/api/admin/backups/restore', requirePermission('manage_users_roles', '
     const result = restoreBackup(path.join(backupsDir, files[0]), db);
     db.insertAuditLog({ user: req.user, action: 'BACKUP_RESTORED', details: `Restored backup from ${result.restoredTimestamp}`, ip: req.ip });
     res.json(result);
+});
+
+app.get('/api/admin/storage-status', requirePermission('manage_users_roles', 'Forbidden: Super Administrator access required.'), (req, res) => {
+    const storedFilesCount = db.sqlite.prepare('SELECT COUNT(*) AS cnt FROM stored_files').get()?.cnt ?? 0;
+    res.json({
+        success: true,
+        runtime: isCloudflare ? 'cloudflare' : 'node',
+        d1_connected: Boolean(d1Db),
+        d1_database: d1Db ? 'vc-connect-db' : null,
+        r2_connected: Boolean(r2Bucket),
+        r2_bucket: r2Bucket ? 'vc-connect-uploads' : null,
+        stored_files_count: storedFilesCount
+    });
 });
 
 app.get('/api/health', (req, res) => {
@@ -4894,6 +4951,43 @@ app.get('/api/files/signed-download-token', requireAuth, (req, res) => {
     res.json({ success: true, token, download_url: `/api/files/signed-download?token=${token}` });
 });
 
+function canServeProtectedFile(safeName) {
+    if (isCloudflare) {
+        const hasR2 = Boolean(r2Bucket && typeof db.getStoredFileMeta === 'function' && db.getStoredFileMeta(safeName));
+        const hasChunks = Boolean(db.sqlite.prepare('SELECT 1 FROM stored_file_chunks WHERE filename = ? LIMIT 1').get(safeName));
+        return hasR2 || hasChunks || PUBLIC_SAMPLE_UPLOADS.has(safeName);
+    }
+    return fs.existsSync(path.join(uploadDir, safeName)) || fs.existsSync(path.join(publicUploads, safeName));
+}
+
+function sendProtectedFile(res, safeName, { asDownload = false } = {}) {
+    if (isCloudflare) {
+        const hasChunks = Boolean(db.sqlite.prepare('SELECT 1 FROM stored_file_chunks WHERE filename = ? LIMIT 1').get(safeName));
+        if (hasChunks && typeof db.readFileBlob === 'function') {
+            const blob = db.readFileBlob(safeName);
+            if (blob) {
+                res.type(blob.mimeType);
+                return res.send(blob.buffer);
+            }
+        }
+        const fileMeta = r2Bucket && typeof db.getStoredFileMeta === 'function' ? db.getStoredFileMeta(safeName) : null;
+        if (r2Bucket && fileMeta) {
+            res.setHeader('Content-Type', fileMeta.mime_type || 'application/octet-stream');
+            res.setHeader('X-VC-Serve-R2', `uploads/${safeName}`);
+            return res.status(200).end();
+        }
+        if (PUBLIC_SAMPLE_UPLOADS.has(safeName)) {
+            return sendAssetOrFile(res, path.join(publicUploads, safeName), `/uploads/${safeName}`);
+        }
+        return res.status(404).json({ message: 'File not found.' });
+    }
+    const filePath = path.join(uploadDir, safeName);
+    const pubPath = path.join(publicUploads, safeName);
+    const target = fs.existsSync(filePath) ? filePath : (fs.existsSync(pubPath) ? pubPath : null);
+    if (!target) return res.status(404).json({ message: 'File not found.' });
+    return asDownload ? res.download(target, safeName, { dotfiles: 'allow' }) : res.sendFile(target, { dotfiles: 'allow' });
+}
+
 app.get('/api/files/signed-download', (req, res) => {
     const token = String(req.query.token || '');
     if (!token || !signedFileTokens.has(token)) {
@@ -4905,26 +4999,14 @@ app.get('/api/files/signed-download', (req, res) => {
         return res.status(403).json({ message: 'Download signature has expired.' });
     }
     const safeName = path.basename(rec.filename);
-    const filePath = path.join(uploadDir, safeName);
-    const pubPath = path.join(publicUploads, safeName);
-    const blob = isCloudflare && typeof db.readFileBlob === 'function' ? db.readFileBlob(safeName) : null;
-    const isSampleAsset = PUBLIC_SAMPLE_UPLOADS.has(safeName);
-    const target = (!isCloudflare && fs.existsSync(filePath)) ? filePath : ((!isCloudflare && fs.existsSync(pubPath)) ? pubPath : null);
-    if (!target && !blob && !(isCloudflare && isSampleAsset)) {
+    if (!canServeProtectedFile(safeName)) {
         return res.status(404).json({ message: 'File not found on storage.' });
     }
 
     db.insertAuditLog({ user: { id: rec.userId, username: `user#${rec.userId}`, role_slug: 'verified' }, action: 'SIGNED_FILE_DOWNLOAD', resourceType: 'case', resourceId: rec.caseId, details: `Downloaded ${safeName}`, ip: req.ip });
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
-    if (blob) {
-        res.type(blob.mimeType);
-        return res.send(blob.buffer);
-    }
-    if (isCloudflare && isSampleAsset) {
-        return sendAssetOrFile(res, pubPath, `/uploads/${safeName}`);
-    }
-    res.download(target, safeName, { dotfiles: 'allow' });
+    return sendProtectedFile(res, safeName, { asDownload: true });
 });
 
 app.get('/uploads/:filename', (req, res) => {
@@ -4942,7 +5024,6 @@ app.get('/uploads/:filename', (req, res) => {
     }
 
     const ownership = db.findFileOwnership(safeName);
-    const filePath = path.join(uploadDir, safeName);
     const pubPath = path.join(publicUploads, safeName);
     const isSampleAsset = PUBLIC_SAMPLE_UPLOADS.has(safeName) || (!isCloudflare && fs.existsSync(pubPath));
     let nonCaseAuthorized = false;
@@ -4970,23 +5051,14 @@ app.get('/uploads/:filename', (req, res) => {
         }
     }
 
-    const blob = isCloudflare && typeof db.readFileBlob === 'function' ? db.readFileBlob(safeName) : null;
-    const target = (!isCloudflare && fs.existsSync(filePath)) ? filePath : ((!isCloudflare && fs.existsSync(pubPath)) ? pubPath : null);
-    if (!target && !blob && !(isCloudflare && PUBLIC_SAMPLE_UPLOADS.has(safeName))) {
+    if (!canServeProtectedFile(safeName)) {
         return res.status(404).json({ message: 'File not found.' });
     }
 
     db.insertAuditLog({ user: req.user, action: 'DOWNLOAD_FILE', resourceType: 'case', resourceId: ownership ? ownership.case_id : null, details: `Downloaded ${safeName}`, ip: req.ip });
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
-    if (blob) {
-        res.type(blob.mimeType);
-        return res.send(blob.buffer);
-    }
-    if (isCloudflare && PUBLIC_SAMPLE_UPLOADS.has(safeName)) {
-        return sendAssetOrFile(res, pubPath, `/uploads/${safeName}`);
-    }
-    res.sendFile(target, { dotfiles: 'allow' });
+    return sendProtectedFile(res, safeName, { asDownload: false });
 });
 
 // ==========================================

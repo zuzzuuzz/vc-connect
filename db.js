@@ -4,7 +4,21 @@ const crypto = require('crypto');
 
 const SAFE_DIR = typeof __dirname === 'string' ? __dirname : '/bundle';
 
-function createDoSqliteAdapter(sqlStorage) {
+const D1_SYNC_TABLES = [
+    'portal_settings', 'roles', 'clients', 'sub_clients', 'users', 'vendors',
+    'bank_accounts', 'client_api_credentials', 'cases', 'treatment_plans',
+    'case_attachments', 'step_files', 'case_comments', 'invoices',
+    'invoice_payments', 'chat_messages', 'notifications', 'counters',
+    'audit_logs', 'stored_files'
+];
+const D1_SYNC_SET = new Set(D1_SYNC_TABLES);
+
+function isD1SyncedWriteSql(sql) {
+    const m = String(sql || '').match(/^\s*(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)\s+([a-zA-Z0-9_]+)/i);
+    return Boolean(m && D1_SYNC_SET.has(m[1]));
+}
+
+function createDoSqliteAdapter(sqlStorage, adapterOpts = {}) {
     const norm = v => {
         if (v === undefined || v === null) return null;
         if (typeof v === 'boolean') return v ? 1 : 0;
@@ -13,7 +27,32 @@ function createDoSqliteAdapter(sqlStorage) {
         }
         return v;
     };
+    const txStack = [];
+    const emitWrite = (sql, params) => {
+        if (typeof adapterOpts.onWriteBatch !== 'function' || !isD1SyncedWriteSql(sql)) return;
+        const entry = [sql, params];
+        if (txStack.length > 0) {
+            txStack[txStack.length - 1].push(entry);
+        } else {
+            adapterOpts.onWriteBatch([entry]);
+        }
+    };
     return {
+        _beginTx() {
+            txStack.push([]);
+        },
+        _commitTx() {
+            const committed = txStack.pop() || [];
+            if (committed.length === 0) return;
+            if (txStack.length > 0) {
+                txStack[txStack.length - 1].push(...committed);
+            } else if (typeof adapterOpts.onWriteBatch === 'function') {
+                adapterOpts.onWriteBatch(committed);
+            }
+        },
+        _rollbackTx() {
+            txStack.pop();
+        },
         exec(multiSql) {
             const stmts = String(multiSql || '').split(';').map(s => s.trim()).filter(Boolean);
             for (const stmt of stmts) {
@@ -29,13 +68,22 @@ function createDoSqliteAdapter(sqlStorage) {
         },
         prepare(sql) {
             return {
-                all: (...p) => [...sqlStorage.exec(sql, ...p.map(norm))].map(r => ({ ...r })),
+                all: (...p) => {
+                    const normed = p.map(norm);
+                    const rows = [...sqlStorage.exec(sql, ...normed)].map(r => ({ ...r }));
+                    emitWrite(sql, normed);
+                    return rows;
+                },
                 get: (...p) => {
-                    const rows = [...sqlStorage.exec(sql, ...p.map(norm))];
+                    const normed = p.map(norm);
+                    const rows = [...sqlStorage.exec(sql, ...normed)];
+                    emitWrite(sql, normed);
                     return rows[0] ? { ...rows[0] } : undefined;
                 },
                 run: (...p) => {
-                    const cur = sqlStorage.exec(sql, ...p.map(norm));
+                    const normed = p.map(norm);
+                    const cur = sqlStorage.exec(sql, ...normed);
+                    emitWrite(sql, normed);
                     let meta = null;
                     try {
                         meta = [...sqlStorage.exec('SELECT changes() AS c, last_insert_rowid() AS id')][0];
@@ -197,7 +245,7 @@ function createDatabase(customPath = null, options = {}) {
         PRAGMA busy_timeout = 5000;
     `);
 
-    sqlite.exec(`
+    const SCHEMA_DDL = `
         CREATE TABLE IF NOT EXISTS clients (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT NOT NULL,
@@ -553,14 +601,28 @@ function createDatabase(customPath = null, options = {}) {
             content_json TEXT NOT NULL,
             created_at TEXT NOT NULL
         );
-    `);
+    `;
+    sqlite.exec(SCHEMA_DDL);
+
+    function getSchemaStatements(forD1 = false) {
+        const stmts = SCHEMA_DDL.split(';').map(s => s.trim()).filter(Boolean);
+        return forD1 ? stmts.filter(s => !/\b(?:stored_file_chunks|stored_backups)\b/i.test(s)) : stmts;
+    }
 
     try { sqlite.exec("ALTER TABLE bank_accounts ADD COLUMN extra_json TEXT DEFAULT '{}'"); } catch (e) {}
     try { sqlite.exec("ALTER TABLE case_comments ADD COLUMN is_internal INTEGER NOT NULL DEFAULT 0"); } catch (e) {}
 
     function runTransaction(fn) {
         if (typeof options.transactionSync === 'function') {
-            return options.transactionSync(fn);
+            if (typeof sqlite._beginTx === 'function') sqlite._beginTx();
+            try {
+                const res = options.transactionSync(fn);
+                if (typeof sqlite._commitTx === 'function') sqlite._commitTx();
+                return res;
+            } catch (err) {
+                if (typeof sqlite._rollbackTx === 'function') sqlite._rollbackTx();
+                throw err;
+            }
         }
         sqlite.exec('BEGIN IMMEDIATE');
         try {
@@ -1346,6 +1408,24 @@ function createDatabase(customPath = null, options = {}) {
         });
     }
 
+    if (options.initialHydrateRows && typeof options.initialHydrateRows === 'object') {
+        const existingUsers = sqlite.prepare('SELECT COUNT(*) AS cnt FROM users').get().cnt;
+        if (existingUsers === 0) {
+            runTransaction(() => {
+                for (const t of D1_SYNC_TABLES) {
+                    const rows = options.initialHydrateRows[t];
+                    if (!Array.isArray(rows) || rows.length === 0) continue;
+                    const cols = Object.keys(rows[0]);
+                    if (cols.length === 0) continue;
+                    const ins = sqlite.prepare(`INSERT OR REPLACE INTO ${t} (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`);
+                    for (const row of rows) {
+                        ins.run(...cols.map(c => row[c] ?? null));
+                    }
+                }
+            });
+        }
+    }
+
     seedIfEmpty();
 
     // Idempotent Round-2 migration for existing SQLite files
@@ -1502,6 +1582,25 @@ function createDatabase(customPath = null, options = {}) {
         sqlite.prepare('DELETE FROM stored_files WHERE filename = ?').run(filename);
     }
 
+    function recordStoredFileMeta(filename, mimeType = 'application/octet-stream', totalSize = 0) {
+        const createdAt = new Date().toISOString();
+        sqlite.prepare('INSERT OR REPLACE INTO stored_files (filename, mime_type, total_size, created_at) VALUES (?, ?, ?, ?)')
+            .run(filename, mimeType || 'application/octet-stream', Number(totalSize) || 0, createdAt);
+        return { filename, mimeType, totalSize: Number(totalSize) || 0, createdAt };
+    }
+
+    function getStoredFileMeta(filename) {
+        return plain(sqlite.prepare('SELECT filename, mime_type, total_size, created_at FROM stored_files WHERE filename = ?').get(filename));
+    }
+
+    function exportTableDump(tables = D1_SYNC_TABLES) {
+        const out = {};
+        for (const t of tables) {
+            out[t] = sqlite.prepare(`SELECT * FROM ${t}`).all().map(plain);
+        }
+        return out;
+    }
+
     function pruneExpired(nowMs = Date.now()) {
         sqlite.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(nowMs);
         sqlite.prepare('DELETE FROM idempotency_keys WHERE expires_at <= ?').run(nowMs);
@@ -1594,6 +1693,11 @@ function createDatabase(customPath = null, options = {}) {
         storeFileBlob,
         readFileBlob,
         deleteFileBlob,
+        recordStoredFileMeta,
+        getStoredFileMeta,
+        getSchemaStatements,
+        exportTableDump,
+        D1_SYNC_TABLES,
         pruneExpired,
         exportSnapshot,
         restoreSnapshot,
@@ -1611,5 +1715,6 @@ module.exports = {
     verifyPasswordAsync,
     serializeUser,
     createDatabase,
-    createDoSqliteAdapter
+    createDoSqliteAdapter,
+    D1_SYNC_TABLES
 };

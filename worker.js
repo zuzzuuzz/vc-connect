@@ -1,7 +1,7 @@
 import http from 'node:http';
 import { DurableObject } from 'cloudflare:workers';
 import { httpServerHandler } from 'cloudflare:node';
-import { createDatabase, createDoSqliteAdapter } from './db.js';
+import { createDatabase, createDoSqliteAdapter, D1_SYNC_TABLES } from './db.js';
 import { createApp } from './server.js';
 
 const CSP_HEADER = "default-src 'self'; base-uri 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'self'; script-src 'self' https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' blob: ws: wss:;";
@@ -76,6 +76,63 @@ async function serveEdgeAsset(env, requestUrl, assetPath, { cacheControl = null,
   return new Response(assetRes.body, { status: assetRes.status, headers });
 }
 
+async function serveR2Object(env, r2Key, extraHeaders) {
+  if (!env.UPLOADS_BUCKET) {
+    return new Response(JSON.stringify({ message: 'R2 storage binding missing.' }), {
+      status: 500,
+      headers: { 'Content-Type': 'application/json' }
+    });
+  }
+  const obj = await env.UPLOADS_BUCKET.get(r2Key);
+  if (!obj) {
+    return new Response(JSON.stringify({ message: 'File not found on R2 storage.' }), {
+      status: 404,
+      headers: { 'Content-Type': 'application/json' }
+    });
+  }
+  const headers = new Headers();
+  applySecurityHeaders(headers);
+  if (extraHeaders) {
+    for (const [k, v] of extraHeaders.entries()) {
+      const lower = k.toLowerCase();
+      if (lower !== 'x-vc-serve-r2' && lower !== 'content-length') {
+        headers.set(k, v);
+      }
+    }
+  }
+  if (obj.httpMetadata?.contentType && !headers.has('Content-Type')) {
+    headers.set('Content-Type', obj.httpMetadata.contentType);
+  }
+  headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  return new Response(obj.body, { status: 200, headers });
+}
+
+async function runD1SchemaAndBackfill(d1, db) {
+  const schemaStmts = db.getSchemaStatements(true);
+  for (let i = 0; i < schemaStmts.length; i += 15) {
+    const chunk = schemaStmts.slice(i, i + 15);
+    await d1.batch(chunk.map(s => d1.prepare(s)));
+  }
+  const countRow = await d1.prepare('SELECT COUNT(*) AS cnt FROM users').first();
+  if (Number(countRow?.cnt || 0) === 0) {
+    const dump = db.exportTableDump(D1_SYNC_TABLES);
+    const insStmts = [];
+    for (const table of D1_SYNC_TABLES) {
+      const rows = dump[table];
+      if (!Array.isArray(rows) || rows.length === 0) continue;
+      const cols = Object.keys(rows[0]);
+      if (cols.length === 0) continue;
+      const sql = `INSERT OR REPLACE INTO ${table} (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`;
+      for (const row of rows) {
+        insStmts.push(d1.prepare(sql).bind(...cols.map(c => row[c] ?? null)));
+      }
+    }
+    for (let i = 0; i < insStmts.length; i += 40) {
+      await d1.batch(insStmts.slice(i, i + 40));
+    }
+  }
+}
+
 export class VcConnectDurableObject extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
@@ -83,6 +140,7 @@ export class VcConnectDurableObject extends DurableObject {
     this.env = env;
     this.handler = null;
     this.readyPromise = null;
+    this.d1Ready = false;
   }
 
   ensureReady() {
@@ -90,15 +148,64 @@ export class VcConnectDurableObject extends DurableObject {
       this.readyPromise = this.ctx.blockConcurrencyWhile(async () => {
         globalThis.__VC_CLOUDFLARE_RUNTIME = true;
         syncEnvVars(this.env);
+        const d1 = this.env.D1_DB || null;
+        let doHasUsers = false;
+        try {
+          doHasUsers = [...this.ctx.storage.sql.exec('SELECT COUNT(*) AS cnt FROM users')][0]?.cnt > 0;
+        } catch (e) {}
+
+        let initialHydrateRows = null;
+        if (d1 && !doHasUsers) {
+          try {
+            const d1CountRow = await d1.prepare('SELECT COUNT(*) AS cnt FROM users').first();
+            if (Number(d1CountRow?.cnt || 0) > 0) {
+              const results = await d1.batch(D1_SYNC_TABLES.map(t => d1.prepare(`SELECT * FROM ${t}`)));
+              initialHydrateRows = {};
+              D1_SYNC_TABLES.forEach((t, idx) => {
+                initialHydrateRows[t] = results[idx]?.results || [];
+              });
+            }
+          } catch (e) {}
+        }
+
+        const onWriteBatch = stmts => {
+          if (!d1 || !this.d1Ready || !Array.isArray(stmts) || stmts.length === 0) return;
+          const prepared = [];
+          for (const [sql, params] of stmts) {
+            const stmt = d1.prepare(sql);
+            prepared.push(Array.isArray(params) && params.length > 0 ? stmt.bind(...params) : stmt);
+          }
+          for (let i = 0; i < prepared.length; i += 40) {
+            const chunk = prepared.slice(i, i + 40);
+            this.ctx.waitUntil(
+              d1.batch(chunk).catch(err => console.error('D1 write sync error:', err?.message || err))
+            );
+          }
+        };
+
         const db = createDatabase('cloudflare-do-sqlite', {
-          customSqlite: createDoSqliteAdapter(this.ctx.storage.sql),
-          transactionSync: fn => this.ctx.storage.transactionSync(fn)
+          customSqlite: createDoSqliteAdapter(this.ctx.storage.sql, { onWriteBatch }),
+          transactionSync: fn => this.ctx.storage.transactionSync(fn),
+          initialHydrateRows
         });
-        const { app } = createApp({ db, isCloudflare: true });
+
+        if (d1) {
+          await runD1SchemaAndBackfill(d1, db);
+          this.d1Ready = true;
+        }
+
+        const { app } = createApp({
+          db,
+          isCloudflare: true,
+          r2Bucket: this.env.UPLOADS_BUCKET || null,
+          d1Db: d1,
+          waitUntil: p => this.ctx.waitUntil(p)
+        });
         const server = http.createServer(app);
         this.handler = httpServerHandler(server);
       }).catch(err => {
         this.readyPromise = null;
+        this.d1Ready = false;
         throw err;
       });
     }
@@ -174,6 +281,10 @@ export default {
 
     const stub = env.VC_PORTAL_DO.get(env.VC_PORTAL_DO.idFromName('velourcare-primary'));
     const doRes = await stub.fetch(request);
+    const r2Key = doRes.headers.get('X-VC-Serve-R2');
+    if (r2Key) {
+      return serveR2Object(env, r2Key, doRes.headers);
+    }
     const assetPath = doRes.headers.get('X-VC-Serve-Asset');
     if (assetPath) {
       return serveEdgeAsset(env, url, assetPath, { extraHeaders: doRes.headers });

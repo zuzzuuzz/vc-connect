@@ -21,6 +21,19 @@
       { "name": "VC_PORTAL_DO", "class_name": "VcConnectDurableObject" }
     ]
   },
+  "r2_buckets": [
+    {
+      "binding": "UPLOADS_BUCKET",
+      "bucket_name": "vc-connect-uploads"
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "D1_DB",
+      "database_name": "vc-connect-db",
+      "database_id": "5a29705c-1e69-4144-bf03-926c43c1d001"
+    }
+  ],
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["VcConnectDurableObject"] }
   ],
