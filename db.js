@@ -3,6 +3,7 @@ const path = require('path');
 const crypto = require('crypto');
 
 const SAFE_DIR = typeof __dirname === 'string' ? __dirname : '/bundle';
+const NO_EMAIL_PREFIX = '__no_email__:';
 
 const D1_SYNC_TABLES = [
     'portal_settings', 'roles', 'clients', 'sub_clients', 'users', 'vendors',
@@ -120,7 +121,7 @@ const ALL_PERMISSION_NAMES = [
 const ROLE_DEFAULT_PERMS = {
     'super-admin': ALL_PERMISSION_NAMES,
     'admin': ALL_PERMISSION_NAMES.filter(p => p !== 'manage_stripe_platform'),
-    'case-coordinator': ['view_clients', 'view_sub_clients', 'view_cases', 'create_cases', 'update_cases_details', 'change_case_status', 'can_comment_to_client', 'poke_case_members', 'view_case_activities', 'view_treatment_plans', 'edit_treatment_plans', 'view_invoices'],
+    'case-coordinator': ['view_clients', 'view_sub_clients', 'view_cases', 'create_cases', 'update_cases_details', 'change_case_status', 'change_case_planner', 'can_comment_to_client', 'poke_case_members', 'view_case_activities', 'view_treatment_plans', 'edit_treatment_plans', 'view_invoices'],
     'planner': ['view_clients', 'view_vendors', 'view_cases', 'update_cases_details', 'change_case_status', 'change_case_planner', 'change_shipment_address', 'can_comment_to_client', 'poke_case_members', 'view_case_activities', 'view_treatment_plans', 'create_treatment_plans', 'edit_treatment_plans', 'delete_treatment_plans', 'view_treatment_plan_reviews', 'view_step_files', 'create_step_files', 'edit_step_files', 'delete_step_files', 'update_step_file_status', 'view_manufacturing', 'view_manufacturing_comments'],
     'client': ['view_clients', 'view_sub_clients', 'can_have_sub_clients', 'view_cases', 'create_cases', 'update_cases_details', 'update_patient_details', 'change_case_shipment_address', 'change_shipment_address', 'delete_draft_cases', 'view_case_activities', 'view_treatment_plans', 'evaluate_treatment_plans', 'view_step_files', 'update_step_file_status', 'view_manufacturing', 'view_manufacturing_comments', 'view_invoices', 'pay_invoices'],
     'sub-client': ['view_cases', 'create_cases', 'update_cases_details', 'update_patient_details', 'delete_draft_cases', 'view_case_activities', 'view_treatment_plans', 'evaluate_treatment_plans', 'view_step_files', 'update_step_file_status'],
@@ -163,6 +164,18 @@ const PERMISSION_MATRIX = {
         view_all_cases: 'Own', create_edit_case: 'Own_create', upload_scans_photos: 'Own',
         approve_treatment_plan: 'Own_approve', view_production_queue: 'N', update_production_status: 'N',
         view_invoices: 'Own', create_edit_invoices: 'N', delete_anything: 'N',
+        export_data: 'N', manage_users_roles: 'N', view_audit_log: 'N'
+    },
+    'case-coordinator': {
+        view_all_cases: 'Y', create_edit_case: 'Y', upload_scans_photos: 'Y',
+        approve_treatment_plan: 'N', view_production_queue: 'Y', update_production_status: 'Y',
+        view_invoices: 'Y', create_edit_invoices: 'N', delete_anything: 'N',
+        export_data: 'N', manage_users_roles: 'N', view_audit_log: 'N'
+    },
+    'sub-client': {
+        view_all_cases: 'Own', create_edit_case: 'Own_create', upload_scans_photos: 'Own',
+        approve_treatment_plan: 'Own_approve', view_production_queue: 'N', update_production_status: 'N',
+        view_invoices: 'N', create_edit_invoices: 'N', delete_anything: 'N',
         export_data: 'N', manage_users_roles: 'N', view_audit_log: 'N'
     },
     'none': {
@@ -689,6 +702,7 @@ function createDatabase(customPath = null, options = {}) {
             assignedRoleModal.id = Number(r.client_id);
         }
         const status = parseJson(r.status_json, { label: 'Active', value: r.status_value || 'active', color: r.status_value === 'active' ? 'success' : 'secondary' });
+        const cleanEmail = (typeof r.email === 'string' && r.email.startsWith(NO_EMAIL_PREFIX)) ? '' : (r.email || '');
         let clientObj = extra.client || null;
         if (!clientObj && r.client_id) {
             const cRow = clientMap ? clientMap.get(r.client_id) : sqlite.prepare('SELECT * FROM clients WHERE id = ?').get(r.client_id);
@@ -704,7 +718,7 @@ function createDatabase(customPath = null, options = {}) {
             first_name: r.first_name,
             last_name: r.last_name,
             username: r.username,
-            email: r.email,
+            email: cleanEmail,
             phone: r.phone,
             role_slug: r.role_slug,
             gender: r.gender,
@@ -729,6 +743,26 @@ function createDatabase(customPath = null, options = {}) {
         const status = parseJson(r.status_json, { value: r.status_value, label: r.status_value, color: 'primary' });
         const clinical = parseJson(r.clinical_json, {});
         const batches = parseJson(r.shipment_batches_json, []);
+        const rawPlannerId = Number(clinical.planner_id || (clinical.planner && clinical.planner.id) || 0);
+        let resolvedPlanner = null;
+        let resolvedPlannerId = null;
+        if (rawPlannerId > 0) {
+            const pRow = sqlite.prepare(
+                "SELECT id, name, full_name, username, profile_pic_url FROM users WHERE id = ? AND role_slug IN ('planner','case-coordinator','admin','super-admin')"
+            ).get(rawPlannerId);
+            if (pRow) {
+                const pFullName = pRow.full_name || pRow.name;
+                resolvedPlannerId = pRow.id;
+                resolvedPlanner = {
+                    id: pRow.id,
+                    name: pRow.name,
+                    fullName: pFullName,
+                    full_name: pFullName,
+                    username: pRow.username,
+                    profile_pic_url: pRow.profile_pic_url || '/assets/velourcare-square.png'
+                };
+            }
+        }
         return {
             id: r.id,
             case_id: r.case_id,
@@ -783,6 +817,8 @@ function createDatabase(customPath = null, options = {}) {
             chiefComplaint: r.chief_complaint,
             malocclusion: r.malocclusion,
             ...clinical,
+            planner_id: resolvedPlannerId,
+            planner: resolvedPlanner,
             shipment_batches: batches,
             created_at: r.created_at,
             createdAt: { human_readable: r.created_at, timestamp: r.created_at, iso_date: r.created_at },
@@ -1466,7 +1502,8 @@ function createDatabase(customPath = null, options = {}) {
     function insertAuditLog({ user, action, resourceType = null, resourceId = null, details = null, ip = '127.0.0.1' }) {
         try {
             const ts = new Date().toISOString();
-            const username = user ? (user.username || user.email) : 'anonymous';
+            const rawActor = user ? (user.username || user.email) : 'anonymous';
+            const username = (typeof rawActor === 'string' && rawActor.startsWith(NO_EMAIL_PREFIX)) ? rawActor.slice(NO_EMAIL_PREFIX.length) : rawActor;
             const role = user ? (user.role_slug || 'guest') : 'guest';
             const clientId = user ? (user.client_id || (user.client && user.client.id) || null) : null;
             const res = sqlite.prepare(`
@@ -1709,7 +1746,9 @@ function createDatabase(customPath = null, options = {}) {
 
 module.exports = {
     ALL_PERMISSION_NAMES,
+    ROLE_DEFAULT_PERMS,
     PERMISSION_MATRIX,
+    NO_EMAIL_PREFIX,
     hashPasswordSync,
     hashPasswordAsync,
     verifyPasswordAsync,

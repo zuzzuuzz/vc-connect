@@ -9,7 +9,9 @@ const crypto = require('crypto');
 
 const {
     ALL_PERMISSION_NAMES,
+    ROLE_DEFAULT_PERMS,
     PERMISSION_MATRIX,
+    NO_EMAIL_PREFIX,
     hashPasswordSync,
     hashPasswordAsync,
     verifyPasswordAsync,
@@ -457,6 +459,28 @@ app.use((req, res, next) => {
 app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 app.use(cookieParser());
 
+// Normalize 4xx API error payloads with an `errors` object so the precompiled Vue Axios
+// interceptor surfaces the server's specific message instead of a generic fallback.
+app.use('/api', (req, res, next) => {
+    const origJson = res.json.bind(res);
+    res.json = (body) => {
+        if (
+            res.statusCode >= 400 &&
+            res.statusCode < 500 &&
+            body &&
+            typeof body === 'object' &&
+            !Array.isArray(body) &&
+            typeof body.message === 'string' &&
+            body.message.trim().length > 0 &&
+            !body.errors
+        ) {
+            body = { ...body, errors: { general: [body.message] } };
+        }
+        return origJson(body);
+    };
+    next();
+});
+
 // shortcut: in-process rate limiter, upgrade to Redis when running multiple Node replicas
 const rateLimitBuckets = new Map();
 const RATE_LIMIT_WINDOW_MS = 60 * 1000;
@@ -598,7 +622,7 @@ function canUser(user, action, resource = null) {
         }
     }
     if ((!perm || perm === 'N') && role !== 'none' && role !== 'vendor' && Array.isArray(user.permissions) && checkActions.some(act => user.permissions.includes(act))) {
-        perm = role === 'client' ? 'Own' : 'Y';
+        perm = (role === 'client' || role === 'sub-client') ? 'Own' : 'Y';
     }
     if (!perm && Array.isArray(user.permissions) && checkActions.some(act => user.permissions.includes(act))) {
         perm = 'Y';
@@ -641,7 +665,7 @@ function canAccessClient(user, clientId) {
     if (!user) return false;
     const role = getUserRole(user);
     if (role === 'super-admin' || role === 'admin' || role === 'planner' || role === 'accounts') return true;
-    if (role === 'client') {
+    if (role === 'client' || role === 'sub-client') {
         return Number(user.client_id) === Number(clientId);
     }
     return false;
@@ -812,8 +836,9 @@ function requireCaseAccess(action = 'view_all_cases', paramName = 'id') {
                 return res.status(403).json({ success: false, message: 'Forbidden: You do not have access to clinical patient cases.' });
             }
             if (!canAccessCase(req.user, req.caseRow, action)) {
-                const isSameTenant = role === 'client' && Number(req.user.client_id) === Number(req.caseRow.client_id);
-                if (role === 'client' && !isSameTenant) {
+                const isClinicRole = role === 'client' || role === 'sub-client';
+                const isSameTenant = isClinicRole && Number(req.user.client_id) === Number(req.caseRow.client_id);
+                if (isClinicRole && !isSameTenant) {
                     db.insertAuditLog({
                         user: req.user, action: 'IDOR_CASE_TAMPERING_BLOCKED',
                         resourceType: 'case', resourceId: req.caseRow.id,
@@ -822,7 +847,7 @@ function requireCaseAccess(action = 'view_all_cases', paramName = 'id') {
                     });
                     return res.status(404).json({ message: `Case #${req.params[paramName]} not found.` });
                 }
-                if (role === 'client' && req.user.see_only_own_uploads) {
+                if (isClinicRole && req.user.see_only_own_uploads) {
                     return res.status(404).json({ message: `Case #${req.params[paramName]} not found.` });
                 }
                 return res.status(403).json({ success: false, message: 'Forbidden: Insufficient permissions for this case action.' });
@@ -841,7 +866,7 @@ function buildCaseScopeSql(user, { alias = '', applyMyCasesOnly = false } = {}) 
     if (role === 'accounts' || role === 'none') {
         return { empty: true, sql: '1=0', params: [] };
     }
-    if (role === 'client') {
+    if (role === 'client' || role === 'sub-client') {
         const clientId = Number(user.client_id || (user.client && user.client.id) || 0);
         if (!clientId) return { empty: true, sql: '1=0', params: [] };
         clauses.push(`${pfx}client_id = ?`);
@@ -951,7 +976,9 @@ app.post(['/api/auth/login', '/api/auth/portal/:tenantSlug/login'], async (req, 
         'doctor.rostova@velourcare.com': 'doctor_b'
     };
     const lookupName = aliasMap[cleanUsername] || cleanUsername;
-    const userRow = db.sqlite.prepare('SELECT * FROM users WHERE LOWER(username) = ? OR LOWER(email) = ? LIMIT 1').get(lookupName, lookupName);
+    const userRow = lookupName.startsWith(NO_EMAIL_PREFIX)
+        ? null
+        : db.sqlite.prepare('SELECT * FROM users WHERE LOWER(username) = ? OR (email NOT LIKE ? AND LOWER(email) = ?) LIMIT 1').get(lookupName, `${NO_EMAIL_PREFIX}%`, lookupName);
     let user = userRow ? db.mapUserRow(userRow) : null;
 
     const ipKey = `${req.ip}:${cleanUsername}`;
@@ -1086,7 +1113,9 @@ app.post(['/api/auth/forgot-password', '/api/auth/portal/:tenantSlug/forgot-pass
     const { email } = req.body || {};
     if (email && typeof email === 'string') {
         const cleanEmail = email.trim().toLowerCase();
-        const userRow = db.sqlite.prepare('SELECT * FROM users WHERE LOWER(email) = ? LIMIT 1').get(cleanEmail);
+        const userRow = cleanEmail.startsWith(NO_EMAIL_PREFIX)
+            ? null
+            : db.sqlite.prepare('SELECT * FROM users WHERE LOWER(email) = ? LIMIT 1').get(cleanEmail);
         if (userRow) {
             const user = db.mapUserRow(userRow);
             const resetToken = crypto.randomBytes(32).toString('hex');
@@ -1391,6 +1420,9 @@ app.post('/api/permissions/:id/user', requirePermission('manage_users_roles'), (
     const userId = parseInt(req.params.id, 10);
     const userRow = db.sqlite.prepare('SELECT * FROM users WHERE id = ?').get(userId);
     if (!userRow) return res.status(404).json({ message: 'User not found.' });
+    if (!userRow.email || String(userRow.email).startsWith(NO_EMAIL_PREFIX)) {
+        return res.status(422).json({ success: false, message: 'Email does not exist.', errors: { email: ['Email does not exist.'] } });
+    }
     if (Array.isArray(req.body?.permissions)) {
         const selected = req.body.permissions
             .map(pid => ALL_PERMS_META.find(p => p.id === pid || p.name === pid))
@@ -1480,7 +1512,8 @@ app.delete('/api/roles/:id', requirePermission('manage_users_roles'), (req, res)
 const USER_FILTER_OPTIONS = {
     roles: {
         'super-admin': 'Super Admin', 'admin': 'Admin', 'case-coordinator': 'Case Coordinator',
-        'planner': 'CAD Planner', 'client': 'Client / Doctor', 'sub-client': 'Sub Client', 'vendor': 'Vendor / Lab'
+        'planner': 'CAD Planner', 'client': 'Client / Doctor', 'sub-client': 'Sub Client', 'vendor': 'Vendor / Lab',
+        'accounts': 'Accounts'
     },
     genders: { male: 'Male', female: 'Female', other: 'Other' },
     statuses: { active: 'Active', inactive: 'Inactive', pending: 'Pending', suspended: 'Suspended' }
@@ -1501,7 +1534,7 @@ app.get('/api/users', requirePermission('manage_users_roles'), (req, res) => {
             role: {
                 id: u.role_slug === 'super-admin' ? 1 : (u.role_slug === 'admin' ? 2 : 5),
                 name: u.role_slug,
-                label: (u.role_slug || 'none').replace(/-/g, ' ').replace(/\b\w/g, l => l.toUpperCase())
+                label: roleObj(u.role_slug).label
             }
         };
     });
@@ -1532,7 +1565,7 @@ app.get('/api/users/:id', requirePermission('manage_users_roles'), (req, res) =>
             role: {
                 id: u.role_slug === 'super-admin' ? 1 : 2,
                 name: u.role_slug,
-                label: (u.role_slug || 'none').replace(/-/g, ' ').replace(/\b\w/g, l => l.toUpperCase()),
+                label: roleObj(u.role_slug).label,
                 permissions: userPerms
             },
             permissions: userPerms
@@ -1552,11 +1585,14 @@ app.post('/api/users', requirePermission('manage_users_roles'), async (req, res)
     const username = uStr.trim();
     const email = eStr.trim().toLowerCase();
     const password = body.password;
-    if (!username || !email) {
-        return res.status(400).json({ success: false, message: 'Username and email are required.' });
+    if (!username) {
+        return res.status(400).json({ success: false, message: 'Username is required.', errors: { username: ['Username is required.'] } });
+    }
+    if (email && (email.startsWith(NO_EMAIL_PREFIX) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))) {
+        return res.status(422).json({ success: false, message: 'Please enter a valid email address.', errors: { email: ['Please enter a valid email address.'] } });
     }
     if (!isStrongPassword(password)) {
-        return res.status(422).json({ success: false, message: 'A strong password (>=8 chars, uppercase, lowercase, number) is required.' });
+        return res.status(422).json({ success: false, message: 'A strong password (>=8 chars, uppercase, lowercase, number) is required.', errors: { password: ['A strong password (>=8 chars, uppercase, lowercase, number) is required.'] } });
     }
 
     const firstName = sanitizeText(fStr.trim());
@@ -1564,17 +1600,25 @@ app.post('/api/users', requirePermission('manage_users_roles'), async (req, res)
     const fullName = `${firstName} ${lastName}`.trim();
     const requestedRole = body.role !== undefined ? body.role : body.role_slug;
     if (requestedRole !== undefined && !hasOwn(PERMISSION_MATRIX, requestedRole)) {
-        return res.status(400).json({ success: false, message: 'Invalid role specified.' });
+        return res.status(400).json({ success: false, message: 'Invalid role specified.', errors: { role: ['Invalid role specified.'] } });
     }
     const roleSlug = requestedRole ? requestedRole : 'none';
     const gender = ['male', 'female', 'other'].includes(String(body.gender || '').toLowerCase()) ? String(body.gender).toLowerCase() : 'other';
     const clientId = body.client_id ? parseInt(body.client_id, 10) : null;
     if (body.client_id !== undefined && body.client_id !== null && body.client_id !== '' && (!clientId || !db.sqlite.prepare('SELECT id FROM clients WHERE id = ?').get(clientId))) {
-        return res.status(400).json({ success: false, message: 'Invalid client_id specified.' });
+        return res.status(400).json({ success: false, message: 'Invalid client_id specified.', errors: { client_id: ['Invalid client_id specified.'] } });
     }
+    if (db.sqlite.prepare('SELECT id FROM users WHERE LOWER(username) = LOWER(?)').get(username)) {
+        return res.status(409).json({ success: false, message: 'Username already exists.', errors: { username: ['Username already exists.'] } });
+    }
+    if (email && db.sqlite.prepare('SELECT id FROM users WHERE LOWER(email) = LOWER(?)').get(email)) {
+        return res.status(409).json({ success: false, message: 'Email already exists.', errors: { email: ['Email already exists.'] } });
+    }
+    const dbEmail = email || `${NO_EMAIL_PREFIX}${username.toLowerCase()}`;
     const seeOnlyOwn = body.see_only_own_uploads ? 1 : 0;
 
     const matrixPerms = Object.entries(PERMISSION_MATRIX[roleSlug] || {}).filter(([, v]) => v !== 'N').map(([k]) => k);
+    const userPerms = Array.from(new Set([...(ROLE_DEFAULT_PERMS[roleSlug] || []), ...matrixPerms]));
     const { hash, salt } = await hashPasswordAsync(password);
     const statusJson = JSON.stringify({ label: 'Active', value: 'active', color: 'success' });
 
@@ -1583,17 +1627,17 @@ app.post('/api/users', requirePermission('manage_users_roles'), async (req, res)
             INSERT INTO users (name, full_name, first_name, last_name, username, email, phone, role_slug, gender, is_super_admin, client_id, see_only_own_uploads, status_value, status_json, profile_pic_url, password_hash, password_salt, permissions_json, integrations_json, extra_json, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, '/assets/velourcare-square.png', ?, ?, ?, '{}', '{}', ?)
         `).run(
-            fullName, fullName, firstName, lastName, username, email,
+            fullName, fullName, firstName, lastName, username, dbEmail,
             sanitizeText(String(body.phone || '+971 4 000 0000')),
             roleSlug, gender, roleSlug === 'super-admin' ? 1 : 0,
             clientId, seeOnlyOwn, statusJson, hash, salt,
-            JSON.stringify(matrixPerms), formatClinicDateTime()
+            JSON.stringify(userPerms), formatClinicDateTime()
         );
         const created = db.mapUserRow(db.sqlite.prepare('SELECT * FROM users WHERE id = ?').get(Number(result.lastInsertRowid)));
         db.insertAuditLog({ user: req.user, action: 'USER_CREATED', resourceType: 'user', resourceId: created.id, details: `Created user ${username} (${roleSlug})`, ip: req.ip });
         res.status(201).json({ success: true, message: 'User created successfully', data: serializeUser(created) });
     } catch (e) {
-        return res.status(409).json({ success: false, message: 'Username or email already exists.' });
+        return res.status(409).json({ success: false, message: 'Username or email already exists.', errors: { username: ['Username or email already exists.'] } });
     }
 });
 
@@ -1616,10 +1660,17 @@ app.put('/api/users/:id', requirePermission('manage_users_roles'), (req, res) =>
     const roleSlug = body.role_slug ? body.role_slug : existing.role_slug;
     const clientId = body.client_id !== undefined ? (body.client_id ? parseInt(body.client_id, 10) : null) : existing.client_id;
     const seeOwn = body.see_only_own_uploads !== undefined ? (body.see_only_own_uploads ? 1 : 0) : existing.see_only_own_uploads;
+    const nextIsSuperAdmin = roleSlug === 'super-admin' ? 1 : 0;
+    const nextPermsJson = body.role_slug !== undefined
+        ? JSON.stringify(Array.from(new Set([
+            ...(ROLE_DEFAULT_PERMS[roleSlug] || []),
+            ...Object.entries(PERMISSION_MATRIX[roleSlug] || {}).filter(([, v]) => v !== 'N').map(([k]) => k)
+        ])))
+        : existing.permissions_json;
 
     db.sqlite.prepare(`
-        UPDATE users SET name = ?, full_name = ?, first_name = ?, last_name = ?, phone = ?, role_slug = ?, client_id = ?, see_only_own_uploads = ? WHERE id = ?
-    `).run(fullName, fullName, first, last, phone, roleSlug, clientId, seeOwn, userId);
+        UPDATE users SET name = ?, full_name = ?, first_name = ?, last_name = ?, phone = ?, role_slug = ?, is_super_admin = ?, permissions_json = ?, client_id = ?, see_only_own_uploads = ? WHERE id = ?
+    `).run(fullName, fullName, first, last, phone, roleSlug, nextIsSuperAdmin, nextPermsJson, clientId, seeOwn, userId);
 
     const updated = db.mapUserRow(db.sqlite.prepare('SELECT * FROM users WHERE id = ?').get(userId));
     db.insertAuditLog({ user: req.user, action: 'USER_UPDATED', resourceType: 'user', resourceId: userId, details: `Updated user ${userId}`, ip: req.ip });
@@ -1649,7 +1700,9 @@ app.post('/api/users/:id/update-role', requirePermission('manage_users_roles'), 
     if (!hasOwn(PERMISSION_MATRIX, newRole)) {
         return res.status(400).json({ success: false, message: 'Invalid role specified.' });
     }
-    db.sqlite.prepare('UPDATE users SET role_slug = ?, is_super_admin = ? WHERE id = ?').run(newRole, newRole === 'super-admin' ? 1 : 0, userId);
+    const matrixPerms = Object.entries(PERMISSION_MATRIX[newRole] || {}).filter(([, v]) => v !== 'N').map(([k]) => k);
+    const nextPerms = Array.from(new Set([...(ROLE_DEFAULT_PERMS[newRole] || []), ...matrixPerms]));
+    db.sqlite.prepare('UPDATE users SET role_slug = ?, is_super_admin = ?, permissions_json = ? WHERE id = ?').run(newRole, newRole === 'super-admin' ? 1 : 0, JSON.stringify(nextPerms), userId);
     const updated = db.mapUserRow(db.sqlite.prepare('SELECT * FROM users WHERE id = ?').get(userId));
     db.insertAuditLog({ user: req.user, action: 'USER_ROLE_CHANGED', resourceType: 'user', resourceId: userId, details: `Changed user ${userId} role to ${newRole}`, ip: req.ip });
     res.json({ success: true, message: 'User role updated successfully', data: serializeUser(updated) });
@@ -1685,6 +1738,9 @@ app.post('/api/users/:id/send-reset-password-request', requirePermission('manage
     const userId = parseInt(req.params.id, 10);
     const userRow = db.sqlite.prepare('SELECT * FROM users WHERE id = ?').get(userId);
     if (!userRow) return res.status(404).json({ message: 'User not found.' });
+    if (!userRow.email || String(userRow.email).startsWith(NO_EMAIL_PREFIX)) {
+        return res.status(422).json({ success: false, message: 'Email does not exist.', errors: { email: ['Email does not exist.'] } });
+    }
     const resetToken = crypto.randomBytes(32).toString('hex');
     passwordResetTokens.set(resetToken, { userId, email: userRow.email, expiresAt: Date.now() + 15 * 60 * 1000 });
     if (process.env.NODE_ENV !== 'production') {
@@ -1698,6 +1754,9 @@ app.patch('/api/users/:id/change-password', requirePermission('manage_users_role
     const userId = parseInt(req.params.id, 10);
     const userRow = db.sqlite.prepare('SELECT * FROM users WHERE id = ?').get(userId);
     if (!userRow) return res.status(404).json({ message: 'User not found.' });
+    if (!userRow.email || String(userRow.email).startsWith(NO_EMAIL_PREFIX)) {
+        return res.status(422).json({ success: false, message: 'Email does not exist.', errors: { email: ['Email does not exist.'] } });
+    }
     const newPassword = req.body?.password || req.body?.new_password;
     if (!isStrongPassword(newPassword)) {
         return res.status(422).json({ success: false, message: 'Password must be >= 8 characters with uppercase, lowercase, and numbers.' });
@@ -1836,7 +1895,7 @@ function getCasesFilterOptionsPayload(user) {
     const settings = db.getPortalSettingsObj();
     const role = getUserRole(user);
     const allClients = settings.clients || [];
-    const scopedClients = (role === 'client')
+    const scopedClients = (role === 'client' || role === 'sub-client')
         ? allClients.filter(c => Number(c.id) === Number(user.client_id))
         : (role === 'accounts' || role === 'none' ? [] : allClients);
 
@@ -1851,12 +1910,12 @@ function getCasesFilterOptionsPayload(user) {
         shipment_addresses: c.addresses || []
     }));
 
-    const doctorsSql = role === 'client'
+    const doctorsSql = (role === 'client' || role === 'sub-client')
         ? "SELECT id, name, client_id FROM users WHERE role_slug = 'client' AND client_id = ?"
         : "SELECT id, name, client_id FROM users WHERE role_slug = 'client'";
     const doctors = (role === 'accounts' || role === 'none')
         ? []
-        : (role === 'client' ? db.sqlite.prepare(doctorsSql).all(Number(user.client_id)) : db.sqlite.prepare(doctorsSql).all()).map(db.plain);
+        : ((role === 'client' || role === 'sub-client') ? db.sqlite.prepare(doctorsSql).all(Number(user.client_id)) : db.sqlite.prepare(doctorsSql).all()).map(db.plain);
 
     const CASE_STATUS_LABELS = {
         'newly-created': 'Newly Created',
@@ -1893,15 +1952,15 @@ function getCasesFilterOptionsPayload(user) {
         'start-manufacturing': 'Ready For Manufacturing',
         'steps-revision-requested': 'Steps Revision Requested'
     };
-    const changeableStatuses = ['super-admin', 'admin', 'planner'].includes(role)
+    const changeableStatuses = ['super-admin', 'admin', 'planner', 'case-coordinator'].includes(role)
         ? CASE_STATUS_LABELS
         : (role === 'vendor' ? VENDOR_CHANGEABLE_STATUSES
             : (['client', 'sub-client'].includes(role) ? CLIENT_CHANGEABLE_STATUSES : {}));
 
     const planners = {};
     if (!['vendor', 'accounts', 'none'].includes(role)) {
-        const pRows = db.sqlite.prepare("SELECT id, name FROM users WHERE role_slug IN ('planner','admin','super-admin') AND status_value = 'active' ORDER BY id ASC").all();
-        for (const p of pRows) planners[p.id] = p.name;
+        const pRows = db.sqlite.prepare("SELECT id, name, full_name FROM users WHERE role_slug IN ('planner','case-coordinator','admin','super-admin') AND status_value = 'active' ORDER BY id ASC").all();
+        for (const p of pRows) planners[p.id] = p.full_name || p.name;
     }
 
     return {
@@ -2349,9 +2408,22 @@ app.get('/api/cases/:id', ...requireCaseAccess('view_all_cases'), (req, res) => 
         }];
     }
 
+    const role = getUserRole(req.user);
+    const membersSql = ['client', 'sub-client'].includes(role)
+        ? "SELECT id, name, role_slug, profile_pic_url FROM users WHERE (client_id = ? OR role_slug IN ('admin','super-admin','planner','case-coordinator')) AND status_value = 'active'"
+        : "SELECT id, name, role_slug, profile_pic_url FROM users WHERE status_value = 'active'";
+    const discussionMembers = (['client', 'sub-client'].includes(role)
+        ? db.sqlite.prepare(membersSql).all(Number(req.user.client_id))
+        : db.sqlite.prepare(membersSql).all()
+    ).map(db.plain);
+
     db.insertAuditLog({ user: req.user, action: 'VIEW_CASE_DETAIL', resourceType: 'case', resourceId: c.id, details: `Opened case ${c.case_id}`, ip: req.ip });
     res.json({
         changeable_statuses: filterOpts.changeable_statuses,
+        additional: {
+            filter_options: filterOpts,
+            discussion_members: discussionMembers
+        },
         data: {
             ...c,
             upperAlignerCount: upperCount,
@@ -2466,10 +2538,34 @@ app.get('/api/cases/:id/activities', ...requireCaseAccess('view_all_cases'), (re
 
 app.patch('/api/cases/:id/assign-planner', requirePermission('change_case_planner'), loadCaseParam('id'), (req, res) => {
     const plannerId = parseInt(req.body?.planner_id, 10);
-    const plannerRow = db.sqlite.prepare("SELECT id, name FROM users WHERE id = ? AND role_slug IN ('planner','admin','super-admin')").get(plannerId);
-    if (!plannerRow) return res.status(400).json({ success: false, message: 'Valid CAD planner ID is required.' });
-    db.insertAuditLog({ user: req.user, action: 'ASSIGN_PLANNER', resourceType: 'case', resourceId: req.caseRow.id, details: `Assigned planner ${plannerRow.id}`, ip: req.ip });
-    res.json({ success: true, message: 'CAD Planner assigned successfully', data: { planner: db.plain(plannerRow) } });
+    const plannerRow = Number.isFinite(plannerId) && plannerId > 0
+        ? db.sqlite.prepare("SELECT id, name, full_name, username, profile_pic_url FROM users WHERE id = ? AND role_slug IN ('planner','case-coordinator','admin','super-admin') AND status_value = 'active'").get(plannerId)
+        : null;
+    if (!plannerRow) {
+        return res.status(400).json({
+            success: false,
+            message: 'Valid active CAD planner ID is required.',
+            errors: { planner_id: ['Valid active CAD planner ID is required.'] }
+        });
+    }
+    const pFullName = plannerRow.full_name || plannerRow.name;
+    const plannerObj = {
+        id: plannerRow.id,
+        name: plannerRow.name,
+        fullName: pFullName,
+        full_name: pFullName,
+        username: plannerRow.username,
+        profile_pic_url: plannerRow.profile_pic_url || '/assets/velourcare-square.png'
+    };
+    const rawCase = db.sqlite.prepare('SELECT clinical_json FROM cases WHERE id = ?').get(req.caseRow.id);
+    const clinical = db.parseJson(rawCase?.clinical_json, {});
+    clinical.planner_id = plannerRow.id;
+    clinical.planner = plannerObj;
+    const nowStr = formatClinicDateTime();
+    db.sqlite.prepare('UPDATE cases SET clinical_json = ?, updated_at = ? WHERE id = ?')
+        .run(JSON.stringify(clinical), nowStr, req.caseRow.id);
+    db.insertAuditLog({ user: req.user, action: 'ASSIGN_PLANNER', resourceType: 'case', resourceId: req.caseRow.id, details: `Assigned planner ${plannerRow.id} (${pFullName})`, ip: req.ip });
+    res.json({ success: true, message: 'CAD Planner assigned successfully', data: { planner: plannerObj } });
 });
 
 app.patch('/api/cases/:id/change-client', requirePermission('manage_users_roles'), loadCaseParam('id'), (req, res) => {
