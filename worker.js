@@ -1,8 +1,16 @@
 import http from 'node:http';
+import path from 'node:path';
+import { Buffer } from 'node:buffer';
 import { DurableObject } from 'cloudflare:workers';
 import { httpServerHandler } from 'cloudflare:node';
 import { createDatabase, createDoSqliteAdapter, D1_SYNC_TABLES } from './db.js';
-import { createApp } from './server.js';
+import {
+  createApp,
+  DANGEROUS_EXTS,
+  ALLOWED_UPLOAD_EXTS,
+  sanitizeFileName,
+  validateMagicBytesBuffer
+} from './server.js';
 
 const CSP_HEADER = "default-src 'self'; base-uri 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'self'; script-src 'self' https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' blob: ws: wss:;";
 const STATIC_EXT_RE = /\.(?:js|mjs|cjs|css|png|jpe?g|gif|svg|ico|webp|woff2?|ttf|eot|map|json|pdf|zip|stl|ply|obj|o3c|txt|xml|wasm)$/i;
@@ -38,7 +46,11 @@ function syncEnvVars(env) {
     'SEED_DEFAULT_PASSWORD',
     'BACKUP_ENCRYPTION_KEY',
     'STRIPE_SECRET_KEY',
-    'STRIPE_WEBHOOK_SECRET'
+    'STRIPE_WEBHOOK_SECRET',
+    'EMAIL_FROM_ADDRESS',
+    'EMAIL_FROM_NAME',
+    'EMAIL_REPLY_TO',
+    'PUBLIC_BASE_URL'
   ]) {
     if (typeof env[key] === 'string' && env[key].length > 0) {
       process.env[key] = env[key];
@@ -199,6 +211,7 @@ export class VcConnectDurableObject extends DurableObject {
           isCloudflare: true,
           r2Bucket: this.env.UPLOADS_BUCKET || null,
           d1Db: d1,
+          emailBinding: this.env.EMAIL || null,
           waitUntil: p => this.ctx.waitUntil(p)
         });
         const server = http.createServer(app);
@@ -226,6 +239,12 @@ export default {
 
     if (url.hostname === 'www.velourcareortho.online') {
       return Response.redirect(`https://velourcareortho.online${pathname}${url.search}`, 301);
+    }
+
+    if (pathname.startsWith('/api/_internal/')) {
+      const headers = new Headers({ 'Content-Type': 'application/json' });
+      applySecurityHeaders(headers);
+      return new Response(JSON.stringify({ message: 'Not found.' }), { status: 404, headers });
     }
 
     if (pathname === '/package.json' || pathname === '/Portal_Security_QA_Checklist.pdf') {
@@ -266,9 +285,12 @@ export default {
       }
       if (pathname.startsWith('/assets/')) {
         const base = pathname.split('/').pop() || '';
-        const cacheControl = HASHED_ASSET_RE.test(base)
-          ? 'public, max-age=31536000, immutable'
-          : (/\.(?:png|jpe?g|gif|svg|ico|webp)$/i.test(base) ? 'no-cache, must-revalidate' : 'public, max-age=31536000, immutable');
+        const noCacheBundle = base === 'forgot-password-By95susP.js' || base === 'index-5EUXN9UG.js' || base === 'vc-portal-runtime.js';
+        const cacheControl = noCacheBundle
+          ? 'no-cache, must-revalidate'
+          : (HASHED_ASSET_RE.test(base)
+            ? 'public, max-age=31536000, immutable'
+            : (/\.(?:png|jpe?g|gif|svg|ico|webp)$/i.test(base) ? 'no-cache, must-revalidate' : 'public, max-age=31536000, immutable'));
         return serveEdgeAsset(env, url, pathname, { cacheControl });
       }
       if (/^\/(?:favicon(?:-16x16|-32x32)?\.png|apple-touch-icon\.png|site\.webmanifest)$/.test(pathname)) {
@@ -280,6 +302,113 @@ export default {
     }
 
     const stub = env.VC_PORTAL_DO.get(env.VC_PORTAL_DO.idFromName('velourcare-primary'));
+
+    const contentType = (request.headers.get('content-type') || '').toLowerCase();
+    const attMatch = (request.method === 'POST' && env.UPLOADS_BUCKET && contentType.includes('multipart/form-data'))
+      ? pathname.match(/^\/api\/cases\/([^/]+)\/attachments\/?$/)
+      : null;
+
+    if (attMatch) {
+      const caseParam = attMatch[1];
+      const forwardHeaders = new Headers();
+      for (const [k, v] of request.headers.entries()) {
+        const lower = k.toLowerCase();
+        if (lower !== 'content-type' && lower !== 'content-length') {
+          forwardHeaders.set(k, v);
+        }
+      }
+      forwardHeaders.set('X-VC-Internal-Edge', '1');
+
+      const authReq = new Request(new URL(`/api/_internal/authorize-attachment/${caseParam}`, url).toString(), {
+        method: 'POST',
+        headers: forwardHeaders
+      });
+      const authRes = await stub.fetch(authReq);
+      if (!authRes.ok) {
+        return authRes;
+      }
+
+      const jsonErr = (status, message) => {
+        const headers = new Headers({ 'Content-Type': 'application/json' });
+        applySecurityHeaders(headers);
+        return new Response(JSON.stringify({ success: false, message, errors: { general: [message] } }), { status, headers });
+      };
+
+      let formData;
+      try {
+        formData = await request.formData();
+      } catch (e) {
+        return jsonErr(400, 'Invalid multipart upload.');
+      }
+
+      const files = [];
+      for (const [, entry] of formData.entries()) {
+        if (entry && typeof entry === 'object' && typeof entry.arrayBuffer === 'function' && typeof entry.name === 'string') {
+          files.push(entry);
+        }
+      }
+      if (files.length === 0) {
+        return jsonErr(400, 'Attachment file is required.');
+      }
+      if (files.length > 10) {
+        return jsonErr(400, 'Too many files uploaded (maximum 10 per request).');
+      }
+
+      const MAX_FILE_BYTES = 150 * 1024 * 1024;
+      const prepared = [];
+      for (const file of files) {
+        const original = String(file.name || '').toLowerCase();
+        const parts = original.split('.');
+        if (parts.length > 2) {
+          for (let i = 1; i < parts.length; i++) {
+            const subExt = '.' + parts[i];
+            if (DANGEROUS_EXTS.includes(subExt)) {
+              return jsonErr(400, `File contains prohibited extension '${subExt}'.`);
+            }
+          }
+        }
+        const ext = path.extname(original).toLowerCase();
+        if (DANGEROUS_EXTS.includes(ext) || !ALLOWED_UPLOAD_EXTS.includes(ext)) {
+          return jsonErr(400, `File extension '${ext}' is not permitted.`);
+        }
+        if (file.size > MAX_FILE_BYTES) {
+          return jsonErr(400, `File '${sanitizeFileName(file.name)}' exceeds the 150 MB size limit.`);
+        }
+        const headBuf = Buffer.from(await file.slice(0, 64).arrayBuffer());
+        if (!validateMagicBytesBuffer(headBuf, ext)) {
+          return jsonErr(400, `File '${sanitizeFileName(file.name)}' failed binary content validation for '${ext}'.`);
+        }
+        prepared.push(file);
+      }
+
+      const uploadedMeta = [];
+      for (const file of prepared) {
+        const safeOrig = sanitizeFileName(file.name);
+        const randomHex = globalThis.crypto.randomUUID().replace(/-/g, '');
+        const diskFilename = `${Date.now()}-${randomHex}-${safeOrig}`;
+        const mimeType = file.type || 'application/octet-stream';
+        await env.UPLOADS_BUCKET.put(`uploads/${diskFilename}`, file.stream(), {
+          httpMetadata: { contentType: mimeType },
+          customMetadata: { originalName: safeOrig }
+        });
+        uploadedMeta.push({
+          diskFilename,
+          safeOrig,
+          size: file.size,
+          mimeType
+        });
+      }
+
+      const commitHeaders = new Headers(forwardHeaders);
+      commitHeaders.set('Content-Type', 'application/json');
+      const commitReq = new Request(new URL(`/api/_internal/commit-attachments/${caseParam}`, url).toString(), {
+        method: 'POST',
+        headers: commitHeaders,
+        body: JSON.stringify({ files: uploadedMeta })
+      });
+      return stub.fetch(commitReq);
+    }
+
     const doRes = await stub.fetch(request);
     const r2Key = doRes.headers.get('X-VC-Serve-R2');
     if (r2Key) {

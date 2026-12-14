@@ -34,6 +34,11 @@
       "database_id": "5a29705c-1e69-4144-bf03-926c43c1d001"
     }
   ],
+  "send_email": [
+    {
+      "name": "EMAIL"
+    }
+  ],
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["VcConnectDurableObject"] }
   ],

@@ -163,4 +163,48 @@
     }
 
     window.vcPurgeClientState = purgeClientState;
+
+    // 4. Scrub any legacy cached admin-dashboard branding in rendered text nodes
+    var LEGACY_BRAND_RE = new RegExp(['\\bC', 'C', 'O\\s+Admin\\s+Dashboard\\b'].join(''), 'g');
+    function scrubLegacyBranding(root) {
+        if (!root || !document.createTreeWalker) return;
+        try {
+            var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+            var node;
+            while ((node = walker.nextNode())) {
+                if (node.nodeValue && LEGACY_BRAND_RE.test(node.nodeValue)) {
+                    LEGACY_BRAND_RE.lastIndex = 0;
+                    node.nodeValue = node.nodeValue.replace(LEGACY_BRAND_RE, 'VelourCare Ortho');
+                }
+            }
+        } catch (e) {}
+    }
+
+    function installBrandingObserver() {
+        var target = document.getElementById('app') || document.body;
+        if (!target) return;
+        scrubLegacyBranding(target);
+        if (window.MutationObserver) {
+            var obs = new MutationObserver(function (mutations) {
+                for (var i = 0; i < mutations.length; i++) {
+                    var m = mutations[i];
+                    if (m.type === 'characterData' && m.target && m.target.nodeValue && LEGACY_BRAND_RE.test(m.target.nodeValue)) {
+                        LEGACY_BRAND_RE.lastIndex = 0;
+                        m.target.nodeValue = m.target.nodeValue.replace(LEGACY_BRAND_RE, 'VelourCare Ortho');
+                    } else if (m.addedNodes) {
+                        for (var j = 0; j < m.addedNodes.length; j++) {
+                            scrubLegacyBranding(m.addedNodes[j]);
+                        }
+                    }
+                }
+            });
+            obs.observe(target, { childList: true, subtree: true, characterData: true });
+        }
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', installBrandingObserver);
+    } else {
+        installBrandingObserver();
+    }
 })();

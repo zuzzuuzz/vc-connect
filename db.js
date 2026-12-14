@@ -121,7 +121,7 @@ const ALL_PERMISSION_NAMES = [
 const ROLE_DEFAULT_PERMS = {
     'super-admin': ALL_PERMISSION_NAMES,
     'admin': ALL_PERMISSION_NAMES.filter(p => p !== 'manage_stripe_platform'),
-    'case-coordinator': ['view_clients', 'view_sub_clients', 'view_cases', 'create_cases', 'update_cases_details', 'change_case_status', 'change_case_planner', 'can_comment_to_client', 'poke_case_members', 'view_case_activities', 'view_treatment_plans', 'edit_treatment_plans', 'view_invoices'],
+    'case-coordinator': ['view_clients', 'view_sub_clients', 'view_cases', 'create_cases', 'update_cases_details', 'change_case_status', 'change_case_planner', 'can_comment_to_client', 'poke_case_members', 'view_case_activities', 'view_treatment_plans', 'edit_treatment_plans'],
     'planner': ['view_clients', 'view_vendors', 'view_cases', 'update_cases_details', 'change_case_status', 'change_case_planner', 'change_shipment_address', 'can_comment_to_client', 'poke_case_members', 'view_case_activities', 'view_treatment_plans', 'create_treatment_plans', 'edit_treatment_plans', 'delete_treatment_plans', 'view_treatment_plan_reviews', 'view_step_files', 'create_step_files', 'edit_step_files', 'delete_step_files', 'update_step_file_status', 'view_manufacturing', 'view_manufacturing_comments'],
     'client': ['view_clients', 'view_sub_clients', 'can_have_sub_clients', 'view_cases', 'create_cases', 'update_cases_details', 'update_patient_details', 'change_case_shipment_address', 'change_shipment_address', 'delete_draft_cases', 'view_case_activities', 'view_treatment_plans', 'evaluate_treatment_plans', 'view_step_files', 'update_step_file_status', 'view_manufacturing', 'view_manufacturing_comments', 'view_invoices', 'pay_invoices'],
     'sub-client': ['view_cases', 'create_cases', 'update_cases_details', 'update_patient_details', 'delete_draft_cases', 'view_case_activities', 'view_treatment_plans', 'evaluate_treatment_plans', 'view_step_files', 'update_step_file_status'],
@@ -169,7 +169,7 @@ const PERMISSION_MATRIX = {
     'case-coordinator': {
         view_all_cases: 'Y', create_edit_case: 'Y', upload_scans_photos: 'Y',
         approve_treatment_plan: 'N', view_production_queue: 'Y', update_production_status: 'Y',
-        view_invoices: 'Y', create_edit_invoices: 'N', delete_anything: 'N',
+        view_invoices: 'N', create_edit_invoices: 'N', delete_anything: 'N',
         export_data: 'N', manage_users_roles: 'N', view_audit_log: 'N'
     },
     'sub-client': {
@@ -567,6 +567,16 @@ function createDatabase(customPath = null, options = {}) {
             expires_at INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_idempotency_expires ON idempotency_keys(expires_at);
+
+        CREATE TABLE IF NOT EXISTS password_reset_tokens (
+            token_hash TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            email TEXT NOT NULL,
+            expires_at INTEGER NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_password_reset_user_id ON password_reset_tokens(user_id);
+        CREATE INDEX IF NOT EXISTS idx_password_reset_expires ON password_reset_tokens(expires_at);
 
         CREATE TABLE IF NOT EXISTS audit_logs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1118,7 +1128,7 @@ function createDatabase(customPath = null, options = {}) {
             const seedUsers = [
                 {
                     id: 1, name: 'VelourCare Super Administrator', first_name: 'VelourCare', last_name: 'Super Administrator',
-                    username: 'admin', email: 'admin@velourcare.com', phone: '+971 4 800 8356', role_slug: 'super-admin',
+                    username: 'admin', email: 'nomair.dt@gmail.com', phone: '+971 4 800 8356', role_slug: 'super-admin',
                     gender: 'female', is_super_admin: 1, client_id: 1, see_only_own_uploads: 0,
                     profile_pic_url: '/assets/velourcare-square.png', permissions: ROLE_DEFAULT_PERMS['super-admin'],
                     integrations: { waveatp: true, smile_inspector: true },
@@ -1492,6 +1502,43 @@ function createDatabase(customPath = null, options = {}) {
         });
     }
 
+    if (!sqlite.prepare("SELECT value_json FROM portal_settings WHERE key = 'r2_perms_v4'").get()) {
+        runTransaction(() => {
+            const ccRow = sqlite.prepare("SELECT id, permissions_json FROM roles WHERE name = 'case-coordinator'").get();
+            if (ccRow) {
+                const merged = Array.from(new Set([...parseJson(ccRow.permissions_json, []), ...(ROLE_DEFAULT_PERMS['case-coordinator'] || [])]));
+                sqlite.prepare('UPDATE roles SET permissions_json = ? WHERE id = ?').run(JSON.stringify(merged), ccRow.id);
+            }
+            sqlite.prepare("INSERT OR REPLACE INTO portal_settings (key, value_json) VALUES ('r2_perms_v4', '\"1\"')").run();
+        });
+    }
+
+    if (!sqlite.prepare("SELECT value_json FROM portal_settings WHERE key = 'r2_perms_v5'").get()) {
+        runTransaction(() => {
+            const ccRow = sqlite.prepare("SELECT id, permissions_json FROM roles WHERE name = 'case-coordinator'").get();
+            if (ccRow) {
+                const cleaned = parseJson(ccRow.permissions_json, []).filter(p => p !== 'view_invoices');
+                const merged = Array.from(new Set([...cleaned, ...(ROLE_DEFAULT_PERMS['case-coordinator'] || [])]));
+                sqlite.prepare('UPDATE roles SET permissions_json = ? WHERE id = ?').run(JSON.stringify(merged), ccRow.id);
+            }
+            for (const uRow of sqlite.prepare("SELECT id, permissions_json FROM users WHERE role_slug = 'case-coordinator'").all()) {
+                const cleaned = parseJson(uRow.permissions_json, []).filter(p => p !== 'view_invoices');
+                sqlite.prepare('UPDATE users SET permissions_json = ? WHERE id = ?').run(JSON.stringify(cleaned), uRow.id);
+            }
+            sqlite.prepare("INSERT OR REPLACE INTO portal_settings (key, value_json) VALUES ('r2_perms_v5', '\"1\"')").run();
+        });
+    }
+
+    if (!sqlite.prepare("SELECT value_json FROM portal_settings WHERE key = 'r2_admin_email_v1'").get()) {
+        runTransaction(() => {
+            const taken = sqlite.prepare("SELECT id FROM users WHERE LOWER(email) = 'nomair.dt@gmail.com' AND id != 1").get();
+            if (!taken) {
+                sqlite.prepare("UPDATE users SET email = 'nomair.dt@gmail.com' WHERE id = 1 AND LOWER(email) = 'admin@velourcare.com'").run();
+            }
+            sqlite.prepare("INSERT OR REPLACE INTO portal_settings (key, value_json) VALUES ('r2_admin_email_v1', '\"1\"')").run();
+        });
+    }
+
     function getNextInvoiceNumber() {
         const update = sqlite.prepare('UPDATE counters SET value = value + 1 WHERE name = ? RETURNING value').get('invoice_sequence');
         const nextVal = update ? Number(update.value) : 201;
@@ -1641,6 +1688,7 @@ function createDatabase(customPath = null, options = {}) {
     function pruneExpired(nowMs = Date.now()) {
         sqlite.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(nowMs);
         sqlite.prepare('DELETE FROM idempotency_keys WHERE expires_at <= ?').run(nowMs);
+        sqlite.prepare('DELETE FROM password_reset_tokens WHERE expires_at <= ?').run(nowMs);
     }
 
     const BACKUP_TABLES = ['portal_settings', 'clients', 'sub_clients', 'vendors', 'bank_accounts', 'client_api_credentials', 'cases', 'case_attachments', 'step_files', 'case_comments', 'treatment_plans', 'invoices', 'invoice_payments', 'audit_logs'];

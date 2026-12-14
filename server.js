@@ -207,12 +207,90 @@ function calculateInvoiceTotalsServerSide(rawItems, discountPercent = 0, taxRate
 // ==========================================
 // FILE STORAGE, EXTENSION & MAGIC BYTE VALIDATION + APP FACTORY
 // ==========================================
+const DANGEROUS_EXTS = ['.exe', '.html', '.htm', '.js', '.mjs', '.cjs', '.php', '.sh', '.bat', '.cmd', '.vbs', '.py', '.msi', '.dll', '.com', '.svg', '.ps1'];
+const ALLOWED_UPLOAD_EXTS = ['.stl', '.ply', '.obj', '.pdf', '.png', '.jpg', '.jpeg', '.webp', '.gif', '.zip', '.o3c'];
+
+function sanitizeFileName(name) {
+    const cleaned = path.basename(String(name || 'file')).replace(/[^a-zA-Z0-9._-]/g, '_').replace(/\.\.+/g, '.');
+    const ext = path.extname(cleaned).slice(0, 16);
+    const stem = (ext ? cleaned.slice(0, cleaned.length - ext.length) : cleaned).slice(0, 100);
+    return (stem + ext) || 'asset.bin';
+}
+
+function validateMagicBytesBuffer(head, ext) {
+    if (!head || head.length === 0) return false;
+    const bytesRead = head.length;
+    const textHead = head.toString('utf8').trimStart().toLowerCase();
+
+    // Reject active executable / HTML / script payloads regardless of extension
+    if (
+        head.subarray(0, 2).toString('ascii') === 'MZ' ||
+        (head[0] === 0x7f && head[1] === 0x45 && head[2] === 0x4c && head[3] === 0x46) ||
+        textHead.startsWith('<html') ||
+        textHead.startsWith('<!doctype') ||
+        textHead.startsWith('<script') ||
+        textHead.startsWith('<svg') ||
+        textHead.startsWith('<?php') ||
+        textHead.startsWith('#!')
+    ) {
+        return false;
+    }
+
+    if (ext === '.pdf') {
+        return head.subarray(0, 5).toString('ascii') === '%PDF-';
+    }
+    if (ext === '.zip' || ext === '.o3c') {
+        if (ext === '.o3c' && bytesRead >= 16 && head.subarray(0, 16).toString('ascii') === 'VELOURCARE-ORTHO') {
+            return true;
+        }
+        return head[0] === 0x50 && head[1] === 0x4b && (
+            (head[2] === 0x03 && head[3] === 0x04) ||
+            (head[2] === 0x05 && head[3] === 0x06) ||
+            (head[2] === 0x07 && head[3] === 0x08)
+        );
+    }
+    if (ext === '.png') {
+        const sig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+        return bytesRead >= 8 && sig.every((b, idx) => head[idx] === b);
+    }
+    if (ext === '.jpg' || ext === '.jpeg') {
+        return bytesRead >= 3 && head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff;
+    }
+    if (ext === '.webp') {
+        return bytesRead >= 12 &&
+            head.subarray(0, 4).toString('ascii') === 'RIFF' &&
+            head.subarray(8, 12).toString('ascii') === 'WEBP';
+    }
+    if (ext === '.gif') {
+        const hdr = head.subarray(0, 6).toString('ascii');
+        return bytesRead >= 6 && (hdr === 'GIF87a' || hdr === 'GIF89a');
+    }
+    // .stl, .ply, .obj (ASCII or binary mesh) already cleared executable/HTML signatures above
+    return true;
+}
+
+function validateUploadedMagicBytes(filePath, ext) {
+    try {
+        const fd = fs.openSync(filePath, 'r');
+        const buf = Buffer.alloc(64);
+        const bytesRead = fs.readSync(fd, buf, 0, 64, 0);
+        fs.closeSync(fd);
+        if (bytesRead === 0) return false;
+        return validateMagicBytesBuffer(buf.subarray(0, bytesRead), ext);
+    } catch (e) {
+        return false;
+    }
+}
+
 function createApp(runtimeOpts = {}) {
     const isCloudflare = Boolean(runtimeOpts.isCloudflare || globalThis.__VC_CLOUDFLARE_RUNTIME);
     const r2Bucket = runtimeOpts.r2Bucket || null;
     const d1Db = runtimeOpts.d1Db || null;
+    const emailBinding = runtimeOpts.emailBinding || null;
+    const customEmailSender = typeof runtimeOpts.emailSender === 'function' ? runtimeOpts.emailSender : null;
     const waitUntil = runtimeOpts.waitUntil || (p => Promise.resolve(p).catch(() => {}));
     const PORT = Number(process.env.PORT) || 8000;
+    const RESERVED_DEMO_EMAIL_DOMAINS = new Set(['velourcare.com', 'wrightortho.com', 'example.com', 'example.org', 'example.net', 'example.ae', 'localhost', 'test', 'invalid']);
     const app = express();
     app.disable('x-powered-by');
     if (process.env.TRUST_PROXY !== undefined) {
@@ -243,6 +321,207 @@ function createApp(runtimeOpts = {}) {
         fs.mkdirSync(uploadDir, { recursive: true });
     }
 
+    function buildPublicBaseUrl(req) {
+        if (typeof process.env.PUBLIC_BASE_URL === 'string' && process.env.PUBLIC_BASE_URL.trim()) {
+            return process.env.PUBLIC_BASE_URL.trim().replace(/\/+$/, '');
+        }
+        if (isCloudflare || process.env.NODE_ENV === 'production') {
+            const cleanHost = String(process.env.PUBLIC_HOST || 'velourcareortho.online')
+                .trim()
+                .replace(/^https?:\/\//i, '')
+                .replace(/\/+$/, '');
+            return `https://${cleanHost || 'velourcareortho.online'}`;
+        }
+        const hostMatch = String(req.get('host') || '').trim();
+        if (/^(?:localhost|127\.0\.0\.1)(?::\d{1,5})?$/i.test(hostMatch)) {
+            return `http://${hostMatch}`;
+        }
+        const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+        if (/^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d{1,5})?$/i.test(origin)) {
+            return origin.replace(/\/+$/, '');
+        }
+        return `http://localhost:${PORT}`;
+    }
+
+    function hashResetToken(rawToken) {
+        return crypto.createHash('sha256').update(String(rawToken)).digest('hex');
+    }
+
+    function issuePasswordResetToken(userId, cleanEmail, ttlMs = 60 * 60 * 1000) {
+        const rawToken = crypto.randomBytes(32).toString('hex');
+        const tokenHash = hashResetToken(rawToken);
+        const now = Date.now();
+        db.runTransaction(() => {
+            db.sqlite.prepare('DELETE FROM password_reset_tokens WHERE expires_at <= ?').run(now);
+            db.sqlite.prepare(`
+                INSERT INTO password_reset_tokens (token_hash, user_id, email, expires_at, created_at)
+                VALUES (?, ?, ?, ?, ?)
+            `).run(tokenHash, userId, cleanEmail, now + ttlMs, now);
+        });
+        return rawToken;
+    }
+
+    function buildPasswordResetEmail({ recipientName, recipientEmail, resetUrl, expiresMinutes = 60 }) {
+        const safeName = sanitizeText(String(recipientName || 'there'));
+        const safeEmail = sanitizeText(String(recipientEmail || ''));
+        const safeUrlAttr = String(resetUrl || '').replace(/"/g, '%22');
+        const subject = 'Reset Your VelourCare Ortho Password';
+        const text = [
+            `Hello ${recipientName || 'there'},`,
+            '',
+            `We received a request to reset the password for your VelourCare Ortho account (${recipientEmail}).`,
+            '',
+            `Reset your password using this link (valid for ${expiresMinutes} minutes):`,
+            resetUrl,
+            '',
+            'If you did not request a password reset, you can safely ignore this email.',
+            '',
+            'VelourCare Ortho Portal'
+        ].join('\n');
+        const html = `<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body style="margin:0;padding:24px;background:#f4f7f7;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#1f2937;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:560px;margin:0 auto;background:#ffffff;border-radius:10px;border:1px solid #e5e7eb;overflow:hidden;">
+    <tr>
+      <td style="padding:24px 28px;background:#0d6e6e;color:#ffffff;">
+        <h1 style="margin:0;font-size:20px;font-weight:600;">VelourCare Ortho</h1>
+      </td>
+    </tr>
+    <tr>
+      <td style="padding:28px;">
+        <h2 style="margin:0 0 12px;font-size:18px;color:#111827;">Reset Your Password</h2>
+        <p style="margin:0 0 14px;font-size:14px;line-height:1.6;">Hello ${safeName},</p>
+        <p style="margin:0 0 18px;font-size:14px;line-height:1.6;">We received a request to reset the password for your VelourCare Ortho account (<strong>${safeEmail}</strong>).</p>
+        <p style="margin:24px 0;">
+          <a href="${safeUrlAttr}" style="display:inline-block;padding:12px 24px;background:#0d6e6e;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:600;font-size:14px;">Reset Password</a>
+        </p>
+        <p style="margin:0 0 10px;font-size:13px;line-height:1.5;color:#4b5563;">This link expires in ${expiresMinutes} minutes. If the button above does not open, copy and paste this URL into your browser:</p>
+        <p style="margin:0 0 18px;font-size:12px;line-height:1.5;word-break:break-all;color:#0d6e6e;"><a href="${safeUrlAttr}" style="color:#0d6e6e;">${sanitizeText(resetUrl)}</a></p>
+        <p style="margin:0;font-size:12px;line-height:1.5;color:#6b7280;">If you did not request a password reset, you can safely ignore this email.</p>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+        return { subject, html, text };
+    }
+
+    async function sendTransactionalEmail({ to, subject, html, text, replyTo }) {
+        const toAddr = String(to || '').trim().toLowerCase();
+        const fromAddress = String(process.env.EMAIL_FROM_ADDRESS || 'noreply@velourcareortho.online').trim();
+        const fromName = String(process.env.EMAIL_FROM_NAME || 'VelourCare Ortho').trim();
+        const replyToAddress = String(replyTo || process.env.EMAIL_REPLY_TO || 'nomair.dt@gmail.com').trim();
+
+        if (customEmailSender) {
+            return await customEmailSender({
+                to: toAddr,
+                from: { email: fromAddress, name: fromName },
+                replyTo: replyToAddress,
+                subject,
+                html,
+                text
+            });
+        }
+
+        const domain = toAddr.split('@')[1] || '';
+        if (process.env.DISABLE_OUTBOUND_EMAIL === 'true' || db.dbPath === ':memory:' || RESERVED_DEMO_EMAIL_DOMAINS.has(domain)) {
+            return { sent: false, simulated: true, transport: 'simulated' };
+        }
+
+        if (emailBinding) {
+            const result = await emailBinding.send({
+                to: toAddr,
+                from: { email: fromAddress, name: fromName },
+                replyTo: replyToAddress,
+                subject,
+                html,
+                text
+            });
+            return { sent: true, simulated: false, transport: 'cloudflare-binding', messageId: result?.messageId || null };
+        }
+
+        const apiToken = (process.env.CLOUDFLARE_EMAIL_API_TOKEN || process.env.CLOUDFLARE_API_TOKEN || '').trim();
+        if (apiToken) {
+            const accountId = String(process.env.CLOUDFLARE_ACCOUNT_ID || '116f865d8f3d60ccee03a836253f97aa').trim();
+            const cfRes = await fetch(`https://api.cloudflare.com/client/v4/accounts/${accountId}/email/sending/send`, {
+                method: 'POST',
+                headers: {
+                    Authorization: `Bearer ${apiToken}`,
+                    'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({
+                    to: toAddr,
+                    from: { address: fromAddress, name: fromName },
+                    reply_to: replyToAddress,
+                    subject,
+                    html,
+                    text
+                })
+            });
+            const data = await cfRes.json().catch(() => null);
+            if (!cfRes.ok || data?.success === false) {
+                const errItem = Array.isArray(data?.errors) && data.errors[0];
+                const msg = errItem?.message || data?.message || `Cloudflare Email REST API returned HTTP ${cfRes.status}`;
+                const err = new Error(msg);
+                err.status = cfRes.status;
+                err.code = errItem?.code || cfRes.status;
+                throw err;
+            }
+            return {
+                sent: true,
+                simulated: false,
+                transport: 'cloudflare-rest',
+                messageId: data?.result?.message_id || null
+            };
+        }
+
+        if (!isCloudflare) {
+            const cp = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('node:child_process') : null;
+            const wranglerScript = path.join(safeDir, 'node_modules', 'wrangler', 'bin', 'wrangler.js');
+            if (cp && typeof cp.execFile === 'function' && fs.existsSync(wranglerScript)) {
+                return await new Promise((resolve, reject) => {
+                    const args = [
+                        wranglerScript, 'email', 'sending', 'send',
+                        '--from', fromAddress,
+                        '--from-name', fromName,
+                        '--reply-to', replyToAddress,
+                        '--to', toAddr,
+                        '--subject', subject,
+                        '--text', text,
+                        '--html', html
+                    ];
+                    cp.execFile(
+                        process.execPath,
+                        args,
+                        {
+                            cwd: safeDir,
+                            timeout: 25000,
+                            windowsHide: true,
+                            env: { ...process.env, WRANGLER_HIDE_BANNER: 'true', CI: 'true' }
+                        },
+                        (error, stdout, stderr) => {
+                            if (error) {
+                                const detail = String(stderr || stdout || error.message || 'Wrangler email send failed').trim();
+                                const wrapped = new Error(detail);
+                                wrapped.cause = error;
+                                return reject(wrapped);
+                            }
+                            resolve({
+                                sent: true,
+                                simulated: false,
+                                transport: 'wrangler-cli',
+                                output: String(stdout || '').trim()
+                            });
+                        }
+                    );
+                });
+            }
+        }
+
+        throw new Error('No transactional email transport is configured for this runtime.');
+    }
+
     function sendAssetOrFile(res, localFilePath, assetUrlPath) {
         if (isCloudflare) {
             res.setHeader('X-VC-Serve-Asset', assetUrlPath);
@@ -250,67 +529,6 @@ function createApp(runtimeOpts = {}) {
         }
         return res.sendFile(localFilePath, { dotfiles: 'allow' });
     }
-
-const DANGEROUS_EXTS = ['.exe', '.html', '.htm', '.js', '.mjs', '.cjs', '.php', '.sh', '.bat', '.cmd', '.vbs', '.py', '.msi', '.dll', '.com', '.svg', '.ps1'];
-const ALLOWED_UPLOAD_EXTS = ['.stl', '.ply', '.obj', '.pdf', '.png', '.jpg', '.jpeg', '.zip', '.o3c'];
-
-function sanitizeFileName(name) {
-    const cleaned = path.basename(String(name || 'file')).replace(/[^a-zA-Z0-9._-]/g, '_').replace(/\.\.+/g, '.');
-    const ext = path.extname(cleaned).slice(0, 16);
-    const stem = (ext ? cleaned.slice(0, cleaned.length - ext.length) : cleaned).slice(0, 100);
-    return (stem + ext) || 'asset.bin';
-}
-
-function validateUploadedMagicBytes(filePath, ext) {
-    try {
-        const fd = fs.openSync(filePath, 'r');
-        const buf = Buffer.alloc(64);
-        const bytesRead = fs.readSync(fd, buf, 0, 64, 0);
-        fs.closeSync(fd);
-        if (bytesRead === 0) return false;
-        const head = buf.subarray(0, bytesRead);
-        const textHead = head.toString('utf8').trimStart().toLowerCase();
-
-        // Reject active executable / HTML / script payloads regardless of extension
-        if (
-            head.subarray(0, 2).toString('ascii') === 'MZ' ||
-            (head[0] === 0x7f && head[1] === 0x45 && head[2] === 0x4c && head[3] === 0x46) ||
-            textHead.startsWith('<html') ||
-            textHead.startsWith('<!doctype') ||
-            textHead.startsWith('<script') ||
-            textHead.startsWith('<svg') ||
-            textHead.startsWith('<?php') ||
-            textHead.startsWith('#!')
-        ) {
-            return false;
-        }
-
-        if (ext === '.pdf') {
-            return head.subarray(0, 5).toString('ascii') === '%PDF-';
-        }
-        if (ext === '.zip' || ext === '.o3c') {
-            if (ext === '.o3c' && bytesRead >= 16 && head.subarray(0, 16).toString('ascii') === 'VELOURCARE-ORTHO') {
-                return true;
-            }
-            return head[0] === 0x50 && head[1] === 0x4b && (
-                (head[2] === 0x03 && head[3] === 0x04) ||
-                (head[2] === 0x05 && head[3] === 0x06) ||
-                (head[2] === 0x07 && head[3] === 0x08)
-            );
-        }
-        if (ext === '.png') {
-            const sig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-            return bytesRead >= 8 && sig.every((b, idx) => head[idx] === b);
-        }
-        if (ext === '.jpg' || ext === '.jpeg') {
-            return bytesRead >= 3 && head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff;
-        }
-        // .stl, .ply, .obj (ASCII or binary mesh) already cleared executable/HTML signatures above
-        return true;
-    } catch (e) {
-        return false;
-    }
-}
 
 function cleanupUploadedFiles(req) {
     const files = [];
@@ -341,6 +559,7 @@ async function validateRequestFiles(req, res) {
     if (isCloudflare && files.length > 0) {
         for (const f of files) {
             const buf = fs.readFileSync(f.path);
+            try { fs.unlinkSync(f.path); } catch (e) {}
             const mime = f.mimetype || 'application/octet-stream';
             if (r2Bucket) {
                 await r2Bucket.put(
@@ -354,7 +573,6 @@ async function validateRequestFiles(req, res) {
             } else if (typeof db.storeFileBlob === 'function') {
                 db.storeFileBlob(f.filename, buf, mime);
             }
-            try { fs.unlinkSync(f.path); } catch (e) {}
         }
     }
     return true;
@@ -371,7 +589,7 @@ const storage = multer.diskStorage({
 
 const upload = multer({
     storage,
-    limits: { fileSize: 50 * 1024 * 1024, files: 10 },
+    limits: { fileSize: 150 * 1024 * 1024, files: 10 },
     fileFilter: (req, file, cb) => {
         const original = String(file.originalname || '').toLowerCase();
         const parts = original.split('.');
@@ -503,9 +721,12 @@ function checkRateLimit(key, limit) {
 
 let lastPruneAt = 0;
 app.use('/api', (req, res, next) => {
-    if (isCloudflare && Date.now() - lastPruneAt > 60000) {
-        lastPruneAt = Date.now();
-        pruneRuntimeState(lastPruneAt);
+    if (isCloudflare) {
+        res.on('close', () => cleanupUploadedFiles(req));
+        if (Date.now() - lastPruneAt > 60000) {
+            lastPruneAt = Date.now();
+            pruneRuntimeState(lastPruneAt);
+        }
     }
     const isSensitiveAuth = req.path === '/auth/login' || req.path === '/auth/forgot-password' || req.path === '/auth/reset-password' || req.path === '/auth/accept-invitation' || req.path.startsWith('/auth/portal/');
     const limit = isSensitiveAuth ? RATE_LIMIT_AUTH_MAX : RATE_LIMIT_MAX;
@@ -968,6 +1189,7 @@ app.post(['/api/auth/login', '/api/auth/portal/:tenantSlug/login'], async (req, 
 
     const cleanUsername = String(username).trim().toLowerCase();
     const aliasMap = {
+        'admin@velourcare.com': 'admin',
         'unassigned@velourcare.com': 'new_user',
         'new_user@velourcare.com': 'new_user',
         'unassigned': 'new_user',
@@ -1109,7 +1331,7 @@ app.post('/api/auth/logout', (req, res) => {
     res.json({ success: true, message: 'Logged out successfully' });
 });
 
-app.post(['/api/auth/forgot-password', '/api/auth/portal/:tenantSlug/forgot-password'], (req, res) => {
+app.post(['/api/auth/forgot-password', '/api/auth/portal/:tenantSlug/forgot-password'], async (req, res) => {
     const { email } = req.body || {};
     if (email && typeof email === 'string') {
         const cleanEmail = email.trim().toLowerCase();
@@ -1118,33 +1340,59 @@ app.post(['/api/auth/forgot-password', '/api/auth/portal/:tenantSlug/forgot-pass
             : db.sqlite.prepare('SELECT * FROM users WHERE LOWER(email) = ? LIMIT 1').get(cleanEmail);
         if (userRow) {
             const user = db.mapUserRow(userRow);
-            const resetToken = crypto.randomBytes(32).toString('hex');
-            passwordResetTokens.set(resetToken, {
-                userId: user.id,
-                email: cleanEmail,
-                expiresAt: Date.now() + 15 * 60 * 1000
+            const resetToken = issuePasswordResetToken(user.id, cleanEmail);
+            const tenantSlug = req.params.tenantSlug ? String(req.params.tenantSlug).trim() : '';
+            const resetPath = tenantSlug
+                ? `/${encodeURIComponent(tenantSlug)}/reset-password/${encodeURIComponent(cleanEmail)}/${resetToken}`
+                : `/reset-password/${encodeURIComponent(cleanEmail)}/${resetToken}/`;
+            const resetUrl = `${buildPublicBaseUrl(req)}${resetPath}`;
+            const mail = buildPasswordResetEmail({
+                recipientName: user.fullName || user.name || user.username,
+                recipientEmail: cleanEmail,
+                resetUrl
             });
-            if (process.env.NODE_ENV !== 'production') {
-                console.log(`[DEV OUTBOX] Password reset path: /reset-password/${encodeURIComponent(cleanEmail)}/${resetToken}/`);
+            try {
+                await sendTransactionalEmail({ to: cleanEmail, ...mail });
+            } catch (err) {
+                console.error('Password reset email send failed:', err?.message || err);
+                return res.status(503).json({
+                    success: false,
+                    message: 'Unable to send password reset email right now. Please verify email service configuration or try again shortly.'
+                });
             }
-            db.insertAuditLog({ user, action: 'PASSWORD_RESET_REQUESTED', details: `Password reset requested`, ip: req.ip });
+            db.insertAuditLog({ user, action: 'PASSWORD_RESET_REQUESTED', details: 'Password reset requested', ip: req.ip });
         }
     }
     res.json({
         success: true,
-        message: 'If that email address is in our system, a password reset link has been generated.'
+        message: 'If that email address is registered, a password reset link has been sent. Please check your inbox and spam folder.'
     });
 });
 
 app.post(['/api/auth/reset-password', '/api/auth/portal/:tenantSlug/reset-password'], async (req, res) => {
-    const { token, password, password_confirmation } = req.body || {};
-    if (!token || !passwordResetTokens.has(token)) {
+    const { token, email, password, password_confirmation } = req.body || {};
+    const rawToken = typeof token === 'string' ? token.trim() : '';
+    if (!rawToken) {
         return res.status(400).json({ success: false, message: 'Invalid or expired password reset link.' });
     }
-    const tokenData = passwordResetTokens.get(token);
-    if (Date.now() > tokenData.expiresAt) {
-        passwordResetTokens.delete(token);
+    const tokenHash = hashResetToken(rawToken);
+    let tokenData = db.sqlite.prepare('SELECT token_hash, user_id, email, expires_at FROM password_reset_tokens WHERE token_hash = ?').get(tokenHash);
+    if (!tokenData && passwordResetTokens.has(rawToken)) {
+        const mem = passwordResetTokens.get(rawToken);
+        tokenData = { token_hash: null, user_id: mem.userId, email: mem.email, expires_at: mem.expiresAt };
+        passwordResetTokens.delete(rawToken);
+    }
+    if (!tokenData) {
+        return res.status(400).json({ success: false, message: 'Invalid or expired password reset link.' });
+    }
+    if (Date.now() > Number(tokenData.expires_at)) {
+        if (tokenData.token_hash) {
+            db.sqlite.prepare('DELETE FROM password_reset_tokens WHERE token_hash = ?').run(tokenData.token_hash);
+        }
         return res.status(400).json({ success: false, message: 'Reset link has expired. Please request a new one.' });
+    }
+    if (email !== undefined && email !== null && String(email).trim() !== '' && String(email).trim().toLowerCase() !== String(tokenData.email).trim().toLowerCase()) {
+        return res.status(400).json({ success: false, message: 'Invalid or expired password reset link.' });
     }
     if (password_confirmation !== undefined && password !== password_confirmation) {
         return res.status(422).json({ success: false, message: 'Password confirmation does not match.' });
@@ -1153,15 +1401,26 @@ app.post(['/api/auth/reset-password', '/api/auth/portal/:tenantSlug/reset-passwo
         return res.status(422).json({ success: false, message: 'Password must be at least 8 characters long and contain uppercase, lowercase, and numeric characters.' });
     }
 
-    const userRow = db.sqlite.prepare('SELECT * FROM users WHERE id = ?').get(tokenData.userId);
-    if (!userRow) return res.status(404).json({ success: false, message: 'User not found.' });
+    const userRow = db.sqlite.prepare('SELECT * FROM users WHERE id = ?').get(tokenData.user_id);
+    if (!userRow || String(userRow.email || '').trim().toLowerCase() !== String(tokenData.email).trim().toLowerCase()) {
+        return res.status(404).json({ success: false, message: 'User not found.' });
+    }
 
     const { hash, salt } = await hashPasswordAsync(password);
     db.runTransaction(() => {
         db.sqlite.prepare('UPDATE users SET password_hash = ?, password_salt = ? WHERE id = ?').run(hash, salt, userRow.id);
         db.sqlite.prepare('DELETE FROM sessions WHERE user_id = ?').run(userRow.id);
+        db.sqlite.prepare('DELETE FROM password_reset_tokens WHERE user_id = ?').run(userRow.id);
     });
-    passwordResetTokens.delete(token);
+    for (const k of failedLoginAttempts.keys()) {
+        if (
+            k.endsWith(`:uid:${userRow.id}`) ||
+            k.endsWith(`:${String(userRow.username).toLowerCase()}`) ||
+            k.endsWith(`:${String(tokenData.email).trim().toLowerCase()}`)
+        ) {
+            failedLoginAttempts.delete(k);
+        }
+    }
 
     db.insertAuditLog({ user: db.mapUserRow(userRow), action: 'PASSWORD_RESET_SUCCESS', details: 'Password reset via token and sessions revoked', ip: req.ip });
     res.json({ success: true, message: 'Password has been reset successfully. You may now log in.' });
@@ -1420,9 +1679,6 @@ app.post('/api/permissions/:id/user', requirePermission('manage_users_roles'), (
     const userId = parseInt(req.params.id, 10);
     const userRow = db.sqlite.prepare('SELECT * FROM users WHERE id = ?').get(userId);
     if (!userRow) return res.status(404).json({ message: 'User not found.' });
-    if (!userRow.email || String(userRow.email).startsWith(NO_EMAIL_PREFIX)) {
-        return res.status(422).json({ success: false, message: 'Email does not exist.', errors: { email: ['Email does not exist.'] } });
-    }
     if (Array.isArray(req.body?.permissions)) {
         const selected = req.body.permissions
             .map(pid => ALL_PERMS_META.find(p => p.id === pid || p.name === pid))
@@ -1558,15 +1814,22 @@ app.get('/api/users/:id', requirePermission('manage_users_roles'), (req, res) =>
     const row = db.sqlite.prepare('SELECT * FROM users WHERE id = ?').get(parseInt(req.params.id, 10));
     if (!row) return res.status(404).json({ message: `User #${req.params.id} not found.` });
     const u = serializeUser(db.mapUserRow(row));
+    const roleRow = db.sqlite.prepare('SELECT id, name, label, permissions_json FROM roles WHERE name = ?').get(u.role_slug);
+    const rolePermNames = roleRow
+        ? db.parseJson(roleRow.permissions_json, ROLE_DEFAULT_PERMS[u.role_slug] || [])
+        : (ROLE_DEFAULT_PERMS[u.role_slug] || []);
+    const rolePerms = (Array.isArray(rolePermNames) ? rolePermNames : [])
+        .map(pName => ALL_PERMS_META.find(p => p.name === pName))
+        .filter(Boolean);
     const userPerms = (u.permissions || []).map(pName => ALL_PERMS_META.find(p => p.name === pName)).filter(Boolean);
     res.json({
         data: {
             ...u,
             role: {
-                id: u.role_slug === 'super-admin' ? 1 : 2,
+                id: roleRow ? roleRow.id : (u.role_slug === 'super-admin' ? 1 : 2),
                 name: u.role_slug,
-                label: roleObj(u.role_slug).label,
-                permissions: userPerms
+                label: (roleRow && roleRow.label) ? roleRow.label : roleObj(u.role_slug).label,
+                permissions: rolePerms
             },
             permissions: userPerms
         }
@@ -1647,13 +1910,26 @@ app.put('/api/users/:id', requirePermission('manage_users_roles'), (req, res) =>
     if (!existing) return res.status(404).json({ success: false, message: 'User not found' });
 
     const body = req.body || {};
-    if (!isPlainScalar(body.name) || !isPlainScalar(body.first_name) || !isPlainScalar(body.last_name) || !isPlainScalar(body.phone)) {
+    if (!isPlainScalar(body.name) || !isPlainScalar(body.first_name) || !isPlainScalar(body.last_name) || !isPlainScalar(body.phone) || !isPlainScalar(body.email)) {
         return res.status(400).json({ success: false, message: 'User profile fields must be plain strings.' });
     }
     const first = body.first_name !== undefined ? sanitizeText(String(body.first_name)) : existing.first_name;
     const last = body.last_name !== undefined ? sanitizeText(String(body.last_name)) : existing.last_name;
     const fullName = body.name ? sanitizeText(String(body.name)) : `${first || ''} ${last || ''}`.trim();
     const phone = body.phone !== undefined ? sanitizeText(String(body.phone)) : existing.phone;
+    let nextDbEmail = existing.email;
+    let emailChanged = false;
+    if (body.email !== undefined) {
+        const cleanNewEmail = String(body.email || '').trim().toLowerCase();
+        if (cleanNewEmail && (cleanNewEmail.startsWith(NO_EMAIL_PREFIX) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanNewEmail))) {
+            return res.status(422).json({ success: false, message: 'Please enter a valid email address.', errors: { email: ['Please enter a valid email address.'] } });
+        }
+        if (cleanNewEmail && db.sqlite.prepare('SELECT id FROM users WHERE LOWER(email) = LOWER(?) AND id != ?').get(cleanNewEmail, userId)) {
+            return res.status(409).json({ success: false, message: 'Email already exists.', errors: { email: ['Email already exists.'] } });
+        }
+        nextDbEmail = cleanNewEmail || `${NO_EMAIL_PREFIX}${String(existing.username).toLowerCase()}`;
+        emailChanged = nextDbEmail !== existing.email;
+    }
     if (body.role_slug !== undefined && !hasOwn(PERMISSION_MATRIX, body.role_slug)) {
         return res.status(400).json({ success: false, message: 'Invalid role specified.' });
     }
@@ -1668,9 +1944,14 @@ app.put('/api/users/:id', requirePermission('manage_users_roles'), (req, res) =>
         ])))
         : existing.permissions_json;
 
-    db.sqlite.prepare(`
-        UPDATE users SET name = ?, full_name = ?, first_name = ?, last_name = ?, phone = ?, role_slug = ?, is_super_admin = ?, permissions_json = ?, client_id = ?, see_only_own_uploads = ? WHERE id = ?
-    `).run(fullName, fullName, first, last, phone, roleSlug, nextIsSuperAdmin, nextPermsJson, clientId, seeOwn, userId);
+    db.runTransaction(() => {
+        db.sqlite.prepare(`
+            UPDATE users SET name = ?, full_name = ?, first_name = ?, last_name = ?, email = ?, phone = ?, role_slug = ?, is_super_admin = ?, permissions_json = ?, client_id = ?, see_only_own_uploads = ? WHERE id = ?
+        `).run(fullName, fullName, first, last, nextDbEmail, phone, roleSlug, nextIsSuperAdmin, nextPermsJson, clientId, seeOwn, userId);
+        if (emailChanged) {
+            db.sqlite.prepare('DELETE FROM password_reset_tokens WHERE user_id = ?').run(userId);
+        }
+    });
 
     const updated = db.mapUserRow(db.sqlite.prepare('SELECT * FROM users WHERE id = ?').get(userId));
     db.insertAuditLog({ user: req.user, action: 'USER_UPDATED', resourceType: 'user', resourceId: userId, details: `Updated user ${userId}`, ip: req.ip });
@@ -1734,17 +2015,30 @@ app.patch('/api/users/:id/update-status', requirePermission('manage_users_roles'
     res.json({ success: true, message: 'User status updated', data: serializeUser(updated) });
 });
 
-app.post('/api/users/:id/send-reset-password-request', requirePermission('manage_users_roles'), (req, res) => {
+app.post('/api/users/:id/send-reset-password-request', requirePermission('manage_users_roles'), async (req, res) => {
     const userId = parseInt(req.params.id, 10);
     const userRow = db.sqlite.prepare('SELECT * FROM users WHERE id = ?').get(userId);
     if (!userRow) return res.status(404).json({ message: 'User not found.' });
     if (!userRow.email || String(userRow.email).startsWith(NO_EMAIL_PREFIX)) {
         return res.status(422).json({ success: false, message: 'Email does not exist.', errors: { email: ['Email does not exist.'] } });
     }
-    const resetToken = crypto.randomBytes(32).toString('hex');
-    passwordResetTokens.set(resetToken, { userId, email: userRow.email, expiresAt: Date.now() + 15 * 60 * 1000 });
-    if (process.env.NODE_ENV !== 'production') {
-        console.log(`[DEV OUTBOX] Password reset path: /reset-password/${encodeURIComponent(userRow.email)}/${resetToken}/`);
+    const cleanEmail = String(userRow.email).trim().toLowerCase();
+    const mappedUser = db.mapUserRow(userRow);
+    const resetToken = issuePasswordResetToken(userId, cleanEmail);
+    const resetUrl = `${buildPublicBaseUrl(req)}/reset-password/${encodeURIComponent(cleanEmail)}/${resetToken}/`;
+    const mail = buildPasswordResetEmail({
+        recipientName: mappedUser.fullName || mappedUser.name || mappedUser.username,
+        recipientEmail: cleanEmail,
+        resetUrl
+    });
+    try {
+        await sendTransactionalEmail({ to: cleanEmail, ...mail });
+    } catch (err) {
+        console.error('Admin password reset email send failed:', err?.message || err);
+        return res.status(502).json({
+            success: false,
+            message: 'Failed to deliver password reset email. Please check email service status.'
+        });
     }
     db.insertAuditLog({ user: req.user, action: 'ADMIN_PASSWORD_RESET_ISSUED', resourceType: 'user', resourceId: userId, details: `Issued reset request for user ${userId}`, ip: req.ip });
     res.json({ success: true, message: 'Password reset link sent successfully' });
@@ -1754,9 +2048,6 @@ app.patch('/api/users/:id/change-password', requirePermission('manage_users_role
     const userId = parseInt(req.params.id, 10);
     const userRow = db.sqlite.prepare('SELECT * FROM users WHERE id = ?').get(userId);
     if (!userRow) return res.status(404).json({ message: 'User not found.' });
-    if (!userRow.email || String(userRow.email).startsWith(NO_EMAIL_PREFIX)) {
-        return res.status(422).json({ success: false, message: 'Email does not exist.', errors: { email: ['Email does not exist.'] } });
-    }
     const newPassword = req.body?.password || req.body?.new_password;
     if (!isStrongPassword(newPassword)) {
         return res.status(422).json({ success: false, message: 'Password must be >= 8 characters with uppercase, lowercase, and numbers.' });
@@ -2683,6 +2974,51 @@ function updateDraftHandler(req, res) {
 app.post('/api/cases/:id/update-draft-pipeline', ...requireCaseAccess('create_edit_case'), updateDraftHandler);
 app.post('/api/cases/:id/update-draft', ...requireCaseAccess('create_edit_case'), updateDraftHandler);
 
+app.post('/api/_internal/authorize-attachment/:id', (req, res, next) => {
+    if (!isCloudflare || req.headers['x-vc-internal-edge'] !== '1') {
+        return res.status(404).json({ message: 'Not found.' });
+    }
+    next();
+}, ...requireCaseAccess('upload_scans_photos'), (req, res) => {
+    res.json({ authorized: true, case_id: req.caseRow.id, client_id: req.caseRow.client_id });
+});
+
+app.post('/api/_internal/commit-attachments/:id', (req, res, next) => {
+    if (!isCloudflare || req.headers['x-vc-internal-edge'] !== '1') {
+        return res.status(404).json({ message: 'Not found.' });
+    }
+    next();
+}, ...requireCaseAccess('upload_scans_photos'), (req, res) => {
+    const files = Array.isArray(req.body?.files) ? req.body.files : [];
+    if (files.length === 0) {
+        return res.status(400).json({ success: false, message: 'Attachment file is required.' });
+    }
+    const nowStr = formatClinicDateTime();
+    const ins = db.sqlite.prepare(`
+        INSERT INTO case_attachments (case_id, client_id, uploader_id, disk_filename, original_name, file_url, file_size, mime_type, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const created = [];
+    for (const f of files) {
+        const diskFilename = path.basename(String(f.diskFilename || ''));
+        if (!diskFilename) continue;
+        const safeOrig = sanitizeFileName(f.safeOrig || diskFilename);
+        const sizeNum = Math.max(0, Number(f.size) || 0);
+        const mime = String(f.mimeType || 'application/octet-stream').slice(0, 120);
+        const sizeLabel = `${(sizeNum / 1024 / 1024).toFixed(2)} MB`;
+        if (typeof db.recordStoredFileMeta === 'function') {
+            db.recordStoredFileMeta(diskFilename, mime, sizeNum);
+        }
+        const info = ins.run(req.caseRow.id, req.caseRow.client_id, req.user.id, diskFilename, safeOrig, `/uploads/${diskFilename}`, sizeLabel, mime, nowStr);
+        created.push(db.mapAttachmentRow(db.sqlite.prepare('SELECT * FROM case_attachments WHERE id = ?').get(Number(info.lastInsertRowid))));
+        db.insertAuditLog({ user: req.user, action: 'UPLOAD_ATTACHMENT', resourceType: 'case', resourceId: req.caseRow.id, details: `Uploaded attachment ${safeOrig}`, ip: req.ip });
+    }
+    if (created.length === 0) {
+        return res.status(400).json({ success: false, message: 'Attachment file is required.' });
+    }
+    res.json({ success: true, message: 'File uploaded successfully', data: created.length === 1 ? created[0] : created });
+});
+
 app.post('/api/cases/:id/attachments', ...requireCaseAccess('upload_scans_photos'), upload.any(), async (req, res) => {
     const files = Array.isArray(req.files) ? req.files : (req.file ? [req.file] : []);
     if (files.length === 0) {
@@ -3057,7 +3393,26 @@ app.post('/api/cases/:id/comments/presence/leave', ...requireCaseAccess('view_al
     res.json({ success: true, message: 'Left presence' });
 });
 
-app.post('/api/notifications/send-test-email', requireAuth, (req, res) => {
+app.post('/api/notifications/send-test-email', requireAuth, async (req, res) => {
+    const recipientEmail = (
+        (typeof req.body?.email === 'string' && req.body.email.trim()) ||
+        (req.user?.email && !String(req.user.email).startsWith(NO_EMAIL_PREFIX) ? req.user.email : '') ||
+        'nomair.dt@gmail.com'
+    ).trim().toLowerCase();
+    try {
+        await sendTransactionalEmail({
+            to: recipientEmail,
+            subject: 'VelourCare Ortho — Test Email Notification',
+            html: `<p>Hello,</p><p>This is a test notification from <strong>VelourCare Ortho</strong> confirming outbound email delivery is configured.</p>`,
+            text: 'Hello,\n\nThis is a test notification from VelourCare Ortho confirming outbound email delivery is configured.'
+        });
+    } catch (err) {
+        console.error('Test email send failed:', err?.message || err);
+        return res.status(502).json({
+            success: false,
+            message: 'Failed to send test email. Please check email service status.'
+        });
+    }
     res.json({
         success: true,
         message: 'The test email has been sent successfully. Please check your inbox shortly; it should arrive within a few moments.'
@@ -4045,7 +4400,7 @@ app.patch('/api/sub-clients/:id/update-status', requirePermission('manage_users_
 // ==========================================
 app.get('/api/invoices', requireAuth, (req, res) => {
     const role = getUserRole(req.user);
-    if (role === 'planner' || role === 'vendor' || role === 'none') {
+    if (['planner', 'case-coordinator', 'vendor', 'none'].includes(role)) {
         return res.status(403).json({ success: false, message: 'Forbidden: You do not have permission to view financial invoices.' });
     }
     const { page, perPage, offset } = paginateParams(req.query);
@@ -4083,7 +4438,7 @@ app.get('/api/invoices', requireAuth, (req, res) => {
 
 app.get(['/api/invoices/filter-options', '/api/invoices/as-filter-options'], requireAuth, (req, res) => {
     const role = getUserRole(req.user);
-    if (role === 'planner' || role === 'vendor' || role === 'none') {
+    if (['planner', 'case-coordinator', 'vendor', 'none'].includes(role)) {
         return res.status(403).json({ success: false, message: 'Forbidden.' });
     }
     const clients = role === 'client'
@@ -4129,7 +4484,7 @@ app.get(['/api/invoices/export', '/api/invoices/export-csv'], requireAuth, (req,
 
 app.get('/api/invoices/:id', requireAuth, (req, res) => {
     const role = getUserRole(req.user);
-    if (role === 'planner' || role === 'vendor' || role === 'none') {
+    if (['planner', 'case-coordinator', 'vendor', 'none'].includes(role)) {
         return res.status(403).json({ success: false, message: 'Forbidden: You do not have permission to view financial invoices.' });
     }
     const invRow = db.sqlite.prepare('SELECT * FROM invoices WHERE id = ?').get(parseInt(req.params.id, 10));
@@ -5203,7 +5558,9 @@ if (!isCloudflare) {
         dotfiles: 'allow',
         setHeaders: (res, filePath) => {
             const base = path.basename(filePath);
-            if (/[.-][A-Za-z0-9_-]{8}\.(?:js|mjs|css|png|jpe?g|gif|svg|ico|webp|woff2?)$/i.test(base)) {
+            if (base === 'forgot-password-By95susP.js' || base === 'index-5EUXN9UG.js' || base === 'vc-portal-runtime.js') {
+                res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+            } else if (/[.-][A-Za-z0-9_-]{8}\.(?:js|mjs|css|png|jpe?g|gif|svg|ico|webp|woff2?)$/i.test(base)) {
                 res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
             } else if (/\.(?:png|jpe?g|gif|svg|ico|webp)$/i.test(base)) {
                 res.setHeader('Cache-Control', 'no-cache, must-revalidate');
@@ -5310,4 +5667,10 @@ if (require.main === module) {
     process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 }
 
-module.exports = { createApp };
+module.exports = {
+    createApp,
+    DANGEROUS_EXTS,
+    ALLOWED_UPLOAD_EXTS,
+    sanitizeFileName,
+    validateMagicBytesBuffer
+};
