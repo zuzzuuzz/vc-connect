@@ -166,13 +166,20 @@ const login = async u => (await api('POST', '/api/auth/login', null, { username:
         assert.strictEqual((await api('DELETE', '/api/cases/3/treatment-plans/' + ppPlan, ppT)).status, 200, 'granted delete right works');
         assert((await api('GET', '/api/auth/user', ppT)).json.permissions.includes('view_cases'), 'saving extras keeps the rights from the role');
         assert((await api('GET', '/api/cases/3/activities', ppT)).text.includes('Uploaded step file steps.rar'), 'upload history names the file');
-        // Post-processing sees only cases marked ready for manufacturing, and a case leaves its list once moved on.
+        // Post-processing sees a case from "ready for manufacturing" until delivery, and nothing earlier.
+        const ppStages = ['start-manufacturing', 'in-manufacturing', 'ready-to-ship', 'ready-for-shipment', 'package-in-transit'];
         const ppCases = (await api('GET', '/api/cases?per_page=50', ppT)).json.data;
-        assert(ppCases.length > 0 && ppCases.every(c => c.status.value === 'start-manufacturing'), 'post-processing lists only ready-for-manufacturing cases');
-        const notReady = (await api('GET', '/api/cases?per_page=50', admin)).json.data.find(c => c.status.value !== 'start-manufacturing');
-        assert.strictEqual((await api('GET', '/api/cases/' + notReady.id, ppT)).status, 403, 'post-processing cannot open any other case');
-        assert.strictEqual((await api('PATCH', '/api/cases/3/status', ppT, { status: 'in-manufacturing' })).status, 200, 'post-processing moves the case to the next phase');
-        assert.strictEqual((await api('GET', '/api/cases/3', ppT)).status, 403, 'and it then leaves their list');
+        assert(ppCases.length > 0 && ppCases.every(c => ppStages.includes(c.status.value)), 'post-processing lists only production-stage cases');
+        const notReady = (await api('GET', '/api/cases?per_page=50', admin)).json.data.find(c => !ppStages.includes(c.status.value));
+        assert.strictEqual((await api('GET', '/api/cases/' + notReady.id, ppT)).status, 403, 'post-processing cannot open an earlier case');
+        assert.strictEqual((await api('PATCH', '/api/cases/3/status', ppT, { status: 'in-manufacturing' })).status, 200, 'post-processing starts production');
+        assert.strictEqual((await api('GET', '/api/cases/3', ppT)).status, 200, 'and keeps the case while it is in production');
+        // The later production steps need the "change manufacturing status" right, which the super admin can tick for anyone.
+        assert.strictEqual((await api('PATCH', '/api/cases/3/status', ppT, { status: 'ready-to-ship' })).status, 403, 'not without the manufacturing right');
+        await api('POST', '/api/permissions/' + ppUser.id + '/user', admin, { permissions: ['delete_treatment_plans', 'change_manufacturing_status'] });
+        assert.strictEqual((await api('PATCH', '/api/cases/3/status', ppT, { status: 'ready-to-ship' })).status, 200, 'with it, the next production step works');
+        const acts = (await api('GET', '/api/cases/3/activities', ppT)).json.data;
+        assert(acts.some(x => x.description === 'Changed status to Ready to Ship') && acts.every(x => /^\d{4}-\d\d-\d\d \d\d:\d\d$/.test(x.created_at.human_readable)), 'activities show status names and plain times');
         await api('PATCH', '/api/cases/3/status', admin, { status: 'start-manufacturing' });
         // A simulation link keeps every parameter (the viewer's password is the second one); a script link is refused.
         const simUrl = 'https://viewer.example.com/?mlink=https://cases.example.com/a/b.iiwgl&p=SECRET';

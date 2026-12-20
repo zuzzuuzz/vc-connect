@@ -912,14 +912,14 @@ function canAccessCase(user, caseRow, action = 'view_all_cases') {
     if (!user || !caseRow || caseRow.is_archived) return false;
     const role = getUserRole(user);
     if (role === 'accounts' || role === 'none') return false;
-    if (role === 'post-processing' && (caseRow.status?.value || caseRow.status_value) !== POST_PROCESSING_STATUS) return false;
+    if (role === 'post-processing' && !POST_PROCESSING_STATUSES.includes(caseRow.status?.value || caseRow.status_value)) return false;
     if (role === 'qa' && (PRE_QC_STATUSES.includes(caseRow.status?.value || caseRow.status_value) || (Number(caseRow.qa_id || 0) !== Number(user.id) && !(isOnlyQc(user) && !caseRow.qa_id)))) return false;
     return canUser(user, action, caseRow);
 }
 // QC sees nothing until the planner has marked the case ready for QC.
 const PRE_QC_STATUSES = ['draft', 'newly-created', 'awaiting-doc-input', 'clinical-review', 'in-planning', 'plan-needs-correction'];
-// Post-processing works only on cases QC has marked ready for manufacturing; once they move it on, it leaves their list.
-const POST_PROCESSING_STATUS = 'start-manufacturing';
+// Post-processing sees a case from the moment QC marks it ready for manufacturing until the package is delivered.
+const POST_PROCESSING_STATUSES = ['start-manufacturing', 'in-manufacturing', 'ready-to-ship', 'ready-for-shipment', 'package-in-transit'];
 function isOnlyQc(user) {
     return db.sqlite.prepare("SELECT COUNT(*) AS cnt FROM users WHERE role_slug = 'qa' AND status_value = 'active' AND id != ?").get(Number(user.id)).cnt === 0;
 }
@@ -1193,7 +1193,7 @@ function buildCaseScopeSql(user, { alias = '', applyMyCasesOnly = false } = {}) 
         clauses.push(`${pfx}status_value NOT IN (${PRE_QC_STATUSES.map(v => `'${v}'`).join(', ')})`);
         params.push(Number(user.id));
     } else if (role === 'post-processing') {
-        clauses.push(`${pfx}status_value = '${POST_PROCESSING_STATUS}'`);
+        clauses.push(`${pfx}status_value IN (${POST_PROCESSING_STATUSES.map(v => `'${v}'`).join(', ')})`);
     } else if (role === 'vendor') {
         clauses.push(`(${pfx}status_value IN (${VENDOR_VISIBLE_STATUSES.map(v => `'${v}'`).join(', ')}) OR ${pfx}vendor_id = ?)`);
         params.push(Number(user.id));
@@ -2379,7 +2379,7 @@ function getCasesFilterOptionsPayload(user) {
     };
     const changeableStatuses = ['super-admin', 'admin'].includes(role)
         ? CASE_STATUS_LABELS
-        : (ROLE_STATUSES[role] ? Object.fromEntries(ROLE_STATUSES[role].map(v => [v, CASE_STATUS_MAP[v]]))
+        : (role !== 'vendor' && roleStatuses(user) ? Object.fromEntries(roleStatuses(user).map(v => [v, CASE_STATUS_MAP[v]]))
             : (role === 'vendor' ? VENDOR_CHANGEABLE_STATUSES
                 : (['client', 'sub-client'].includes(role) ? CLIENT_CHANGEABLE_STATUSES : {})));
 
@@ -2992,10 +2992,13 @@ app.get('/api/cases/:id/activities', ...requireCaseAccess('view_all_cases'), (re
           AND a.action NOT LIKE 'IDOR_%' AND a.action NOT IN ('VIEW_CASE_DETAIL', 'LOGIN_FAILED')
         ORDER BY a.id DESC LIMIT 50
     `).all(String(req.caseRow.id));
+    // Shown to staff as written history: clinic time, status names instead of codes, file names without their storage prefix.
+    const when = ts => { const d = new Date(ts); return isNaN(d) ? String(ts || '') : formatClinicDateTime(d); };
+    const tidy = text => String(text || '').replace(/\b\d{13}-[0-9a-f]{32}-/g, '').replace(/(Changed status to )([a-z-]+)/, (m, a, v) => a + (CASE_STATUS_MAP[v] || v));
     const data = logs.length ? logs.map(l => ({
         id: l.id,
         event: l.action,
-        description: l.details,
+        description: tidy(l.details),
         user: {
             id: l.user_id || 0,
             fullName: l.full_name || l.name || l.username || 'VelourCare System',
@@ -3003,7 +3006,7 @@ app.get('/api/cases/:id/activities', ...requireCaseAccess('view_all_cases'), (re
             role: roleObj(l.role || 'admin').label,
             profile_pic_url: l.profile_pic_url || '/assets/velourcare-square.png'
         },
-        created_at: { timestamp: l.timestamp, human_readable: l.timestamp }
+        created_at: { timestamp: when(l.timestamp), human_readable: when(l.timestamp) }
     })) : [{
         id: 1,
         event: 'Case Created',
@@ -3125,6 +3128,13 @@ const ROLE_STATUSES = {
     qa: ['start-manufacturing'],
     'post-processing': ['treatment-plan-uploaded', 'plan-step-files-ready', 'in-manufacturing']
 };
+// A role's own statuses, plus the production steps for anyone the super admin gave "change manufacturing status".
+const MANUFACTURING_STEPS = ['in-manufacturing', 'ready-to-ship', 'package-in-transit', 'package-delivered'];
+function roleStatuses(user) {
+    const own = ROLE_STATUSES[getUserRole(user)];
+    const steps = (user?.permissions || []).includes('change_manufacturing_status') ? MANUFACTURING_STEPS : [];
+    return own || steps.length ? Array.from(new Set([...(own || []), ...steps])) : null;
+}
 // Fine-grained rights (plans, step files) come from the user's permission list; admins always pass.
 const needPerm = perm => (req, res, next) => (['super-admin', 'admin'].includes(getUserRole(req.user)) || (req.user?.permissions || []).includes(perm))
     ? next()
@@ -3147,15 +3157,16 @@ const VENDOR_ALLOWED_STATUSES = new Set([
 
 app.patch('/api/cases/:id/status', requireAuth, loadCaseParam('id'), (req, res) => {
     const role = getUserRole(req.user);
-    if (!(['super-admin', 'admin', 'vendor'].includes(role) || ROLE_STATUSES[role]) || !canAccessCase(req.user, req.caseRow, 'view_all_cases')) {
+    const mine = ['super-admin', 'admin', 'vendor'].includes(role) ? null : roleStatuses(req.user);
+    if (!(['super-admin', 'admin', 'vendor'].includes(role) || mine) || !canAccessCase(req.user, req.caseRow, 'view_all_cases')) {
         return res.status(403).json({ success: false, message: 'Forbidden: You cannot override case workflow status.' });
     }
     const val = sanitizeText(String(req.body?.status || '').trim().toLowerCase());
     if (!val || !ALLOWED_CASE_STATUSES.has(val)) {
         return res.status(400).json({ success: false, message: 'Valid case status value is required.' });
     }
-    if (ROLE_STATUSES[role] && !ROLE_STATUSES[role].includes(val)) {
-        return res.status(403).json({ success: false, message: `Forbidden: Your role can only set: ${ROLE_STATUSES[role].map(v => CASE_STATUS_MAP[v]).join(', ')}.` });
+    if (mine && !mine.includes(val)) {
+        return res.status(403).json({ success: false, message: `Forbidden: Your role can only set: ${mine.map(v => CASE_STATUS_MAP[v]).join(', ')}.` });
     }
     if (role === 'vendor' && !VENDOR_ALLOWED_STATUSES.has(val)) {
         return res.status(403).json({ success: false, message: 'Forbidden: Vendors can only update manufacturing and delivery statuses.' });

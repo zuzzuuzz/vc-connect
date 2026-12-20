@@ -260,9 +260,10 @@
     //     and the super admin's "who may chat with whom" table.
     var chatCss = document.createElement('style');
     chatCss.textContent = '.message-box-drop{display:none!important}' + // Reply / Forward / Copy / Delete have no code behind them
-        '.vc-no-chat .vc-chat-link,.vc-no-discussion .case-discussion-col{display:none!important}' +
+        '.vc-no-chat .vc-chat-link,.vc-no-discussion .case-discussion-col{display:none!important}' + // roles without chat or case discussion (the server refuses both)
         '.vc-no-apidocs li.nav-item:has([data-key="t-api-documentation"]){display:none!important}' + // API docs are for admins
-        '.ribbon-content>ul.list-group-horizontal-md{flex-wrap:wrap}' + // permission page: long groups wrap onto new lines instead of running off the screen // planners have no chat and no case discussion (the server refuses both)
+        '.ribbon-content>ul.list-group-horizontal-md{flex-wrap:wrap}' + // permission page: long groups wrap instead of running off the screen
+        '.acitivity-timeline *{font-family:var(--vz-font-family-primary)!important}' + // activity history in the plain text font, not the heading serif
         '.vc-chat-rules{position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:2000;display:flex;align-items:center;justify-content:center}' +
         '.vc-chat-rules>div{background:#fff;color:#222;border-radius:8px;padding:20px;max-width:95vw;max-height:90vh;overflow:auto}' +
         '.vc-chat-rules td,.vc-chat-rules th{padding:4px 8px;font-size:12px;text-align:center;border:1px solid #ddd}.vc-chat-rules th:first-child,.vc-chat-rules td:first-child{text-align:left;font-weight:600}';
