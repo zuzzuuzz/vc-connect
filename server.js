@@ -902,9 +902,11 @@ function canAccessCase(user, caseRow, action = 'view_all_cases') {
     if (!user || !caseRow || caseRow.is_archived) return false;
     const role = getUserRole(user);
     if (role === 'accounts' || role === 'none') return false;
-    if (role === 'qa' && Number(caseRow.qa_id || 0) !== Number(user.id) && !(isOnlyQc(user) && !caseRow.qa_id)) return false;
+    if (role === 'qa' && (PRE_QC_STATUSES.includes(caseRow.status?.value || caseRow.status_value) || (Number(caseRow.qa_id || 0) !== Number(user.id) && !(isOnlyQc(user) && !caseRow.qa_id)))) return false;
     return canUser(user, action, caseRow);
 }
+// QC sees nothing until the planner has marked the case ready for QC.
+const PRE_QC_STATUSES = ['draft', 'newly-created', 'awaiting-doc-input', 'clinical-review', 'in-planning', 'plan-needs-correction'];
 function isOnlyQc(user) {
     return db.sqlite.prepare("SELECT COUNT(*) AS cnt FROM users WHERE role_slug = 'qa' AND status_value = 'active' AND id != ?").get(Number(user.id)).cnt === 0;
 }
@@ -1046,9 +1048,10 @@ app.use((req, res, next) => {
     if (req.path.startsWith('/api/') && !isPublicApiPath(req.path) && !req.user) {
         return res.status(401).json({ message: 'Unauthenticated.' });
     }
-    // Planners open a case and send it to QC; the discussion, activity, plan and step-file sections are closed to them.
-    if (req.user && getUserRole(req.user) === 'planner' && /^\/api\/cases\/[^/]+\/(comments|activities|treatment-plans|step-files)(\/|$)/.test(req.path)) {
-        return res.status(403).json({ success: false, message: 'Forbidden: Planners can only open a case and mark it ready for QC.' });
+    // Planners open a case and send it to QC; QC opens it, reads the treatment plan and approves it. The other case sections are closed to them.
+    const closedSections = { planner: /^\/api\/cases\/[^/]+\/(comments|activities|treatment-plans|step-files)(\/|$)/, qa: /^\/api\/cases\/[^/]+\/(comments|activities|step-files)(\/|$)/ }[req.user ? getUserRole(req.user) : ''];
+    if (closedSections && closedSections.test(req.path)) {
+        return res.status(403).json({ success: false, message: 'Forbidden: Your role cannot open this part of a case.' });
     }
     if (req.method === 'DELETE' && req.user && !mayDelete(req.user, req.path)) {
         return res.status(403).json({ success: false, message: 'Forbidden: Only the super admin can delete this.' });
@@ -1174,6 +1177,7 @@ function buildCaseScopeSql(user, { alias = '', applyMyCasesOnly = false } = {}) 
     } else if (role === 'qa') {
         const mine = `json_extract(${pfx}clinical_json, '$.qa_id')`;
         clauses.push(isOnlyQc(user) ? `(${mine} = ? OR ${mine} IS NULL)` : `${mine} = ?`);
+        clauses.push(`${pfx}status_value NOT IN (${PRE_QC_STATUSES.map(v => `'${v}'`).join(', ')})`);
         params.push(Number(user.id));
     } else if (role === 'vendor') {
         clauses.push(`(${pfx}status_value IN (${VENDOR_VISIBLE_STATUSES.map(v => `'${v}'`).join(', ')}) OR ${pfx}vendor_id = ?)`);
@@ -1786,8 +1790,8 @@ app.post('/api/permissions/:id/user', requirePermission('manage_users_roles'), s
             .map(pid => ALL_PERMS_META.find(p => p.id === pid || p.name === pid))
             .filter(Boolean)
             .map(p => p.name);
-        const extra = { ...db.parseJson(userRow.extra_json, {}), perms_custom: true };
-        db.sqlite.prepare('UPDATE users SET permissions_json = ?, extra_json = ? WHERE id = ?').run(JSON.stringify(selected), JSON.stringify(extra), userId);
+        // These are extras on top of the user's role; rights that come from the role are changed on the role.
+        db.sqlite.prepare('UPDATE users SET permissions_json = ? WHERE id = ?').run(JSON.stringify(selected), userId);
         db.insertAuditLog({ user: req.user, action: 'USER_PERMISSIONS_UPDATED', resourceType: 'user', resourceId: userId, details: `Updated permissions for user ${userId}`, ip: req.ip });
     }
     res.json({ success: true, message: 'User permissions updated successfully' });
@@ -3103,7 +3107,7 @@ const ALLOWED_CASE_STATUSES = new Set(Object.keys(CASE_STATUS_MAP));
 // The only statuses these roles may set. Admins set any; coordinators set none.
 const ROLE_STATUSES = {
     planner: ['check-plan-quality'],
-    qa: ['plan-needs-correction', 'plan-qa-cleared', 'start-manufacturing'],
+    qa: ['start-manufacturing'],
     'post-processing': ['treatment-plan-uploaded', 'plan-step-files-ready']
 };
 // Fine-grained rights (plans, step files) come from the user's permission list; admins always pass.
@@ -3143,7 +3147,7 @@ app.patch('/api/cases/:id/status', requireAuth, loadCaseParam('id'), (req, res) 
     }
     // Block non-admins from skipping a case straight into manufacturing/shipping before it has reached plan approval.
     // shortcut: forward-gate only; a full per-transition state machine (incl. legal backward correction loops) may need product rules.
-    if (!['super-admin', 'admin'].includes(role)) {
+    if (!['super-admin', 'admin', 'qa'].includes(role)) {
         const order = Object.keys(CASE_STATUS_MAP);
         const approvalIdx = order.indexOf('plan-approved');
         const manufacturingIdx = order.indexOf('plan-step-files-needed');
@@ -3702,7 +3706,7 @@ const CHAT_ONLINE_MS = 45000, CHAT_TYPING_MS = 4000;
 
 app.get('/api/chat/access', requireAuth, (req, res) => {
     chatSeen.set(Number(req.user.id), Date.now()); // the page calls this every 30s, which doubles as the "online" heartbeat
-    res.json({ data: { enabled: chatAllowedRoles(req.user).length > 0, can_manage: Boolean(req.user.is_super_admin), hide_discussion: getUserRole(req.user) === 'planner' } });
+    res.json({ data: { enabled: chatAllowedRoles(req.user).length > 0, can_manage: Boolean(req.user.is_super_admin), hide_discussion: ['planner', 'qa'].includes(getUserRole(req.user)), api_docs: ['super-admin', 'admin'].includes(getUserRole(req.user)) } });
 });
 app.get('/api/chat/rules', requireAuth, superOnly, (req, res) => {
     res.json({ data: { roles: Object.fromEntries(CHAT_ROLES.map(r => [r, ROLE_LABELS[r] || r])), rules: chatRules() } });
@@ -4754,7 +4758,20 @@ app.get('/api/sub-clients/:id', requireAuth, (req, res) => {
     res.json({ data: { id: row.id, name: row.name, email: row.email, phone: row.phone, parent_client_id: row.parent_client_id, status: db.parseJson(row.status_json, {}) } });
 });
 
-app.post('/api/sub-clients', requirePermission('manage_users_roles'), (req, res) => {
+// Admins manage every sub client; a doctor only those of their own clinic (and only if the clinic is allowed sub clients).
+function manageSubClients(req, res, next) {
+    if (!req.user) return res.status(401).json({ message: 'Unauthenticated.' });
+    if (canUser(req.user, 'manage_users_roles')) return next();
+    const clinicId = Number(req.user.client_id) || 0;
+    const clinic = getUserRole(req.user) === 'client' && !req.user.see_only_own_uploads && db.sqlite.prepare('SELECT is_sub_clients_allowed FROM clients WHERE id = ?').get(clinicId);
+    const target = req.params.id ? db.sqlite.prepare('SELECT parent_client_id FROM sub_clients WHERE id = ?').get(parseInt(req.params.id, 10)) : null;
+    if (!clinic || clinic.is_sub_clients_allowed !== 'YES' || (req.params.id && (!target || Number(target.parent_client_id) !== clinicId))) {
+        return res.status(403).json({ success: false, message: 'Forbidden: You can only manage the sub clients of your own clinic.' });
+    }
+    req.body = { ...(req.body || {}), parent_id: clinicId };
+    next();
+}
+app.post('/api/sub-clients', manageSubClients, (req, res) => {
     const body = req.body || {};
     const rawName = scalarStr(body.client_name ?? body.name, 200, '');
     if (rawName === null || !rawName.trim()) {
@@ -4772,7 +4789,7 @@ app.post('/api/sub-clients', requirePermission('manage_users_roles'), (req, res)
     res.json({ success: true, message: 'Sub client created successfully', data: { id: Number(ins.lastInsertRowid), name, email, phone, parent_client_id: parentId, case_id_prefix: prefix, ...extra } });
 });
 
-app.put(['/api/sub-clients/:id', '/api/sub-clients/:id/edit'], requirePermission('manage_users_roles'), (req, res) => {
+app.put(['/api/sub-clients/:id', '/api/sub-clients/:id/edit'], manageSubClients, (req, res) => {
     const id = parseInt(req.params.id, 10);
     const row = db.sqlite.prepare('SELECT * FROM sub_clients WHERE id = ?').get(id);
     if (!row) return res.status(404).json({ success: false, message: 'Sub client not found' });
@@ -4794,7 +4811,7 @@ app.delete('/api/sub-clients/:id', requirePermission('manage_users_roles'), (req
     res.json({ success: true, message: 'Sub client deleted successfully' });
 });
 
-app.patch('/api/sub-clients/:id/update-status', requirePermission('manage_users_roles'), (req, res) => {
+app.patch('/api/sub-clients/:id/update-status', manageSubClients, (req, res) => {
     const id = parseInt(req.params.id, 10);
     const row = db.sqlite.prepare('SELECT id FROM sub_clients WHERE id = ?').get(id);
     if (!row) return res.status(404).json({ success: false, message: 'Sub client not found' });

@@ -260,7 +260,9 @@
     //     and the super admin's "who may chat with whom" table.
     var chatCss = document.createElement('style');
     chatCss.textContent = '.message-box-drop{display:none!important}' + // Reply / Forward / Copy / Delete have no code behind them
-        '.vc-no-chat .vc-chat-link,.vc-no-discussion .case-discussion-col{display:none!important}' + // planners have no chat and no case discussion (the server refuses both)
+        '.vc-no-chat .vc-chat-link,.vc-no-discussion .case-discussion-col{display:none!important}' +
+        '.vc-no-apidocs li.nav-item:has([data-key="t-api-documentation"]){display:none!important}' + // API docs are for admins
+        '.ribbon-content>ul.list-group-horizontal-md{flex-wrap:wrap}' + // permission page: long groups wrap onto new lines instead of running off the screen // planners have no chat and no case discussion (the server refuses both)
         '.vc-chat-rules{position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:2000;display:flex;align-items:center;justify-content:center}' +
         '.vc-chat-rules>div{background:#fff;color:#222;border-radius:8px;padding:20px;max-width:95vw;max-height:90vh;overflow:auto}' +
         '.vc-chat-rules td,.vc-chat-rules th{padding:4px 8px;font-size:12px;text-align:center;border:1px solid #ddd}.vc-chat-rules th:first-child,.vc-chat-rules td:first-child{text-align:left;font-weight:600}';
@@ -286,6 +288,7 @@
             chatAccess = r.ok && r.body ? r.body.data : null;
             document.documentElement.classList.toggle('vc-no-chat', !chatAccess || !chatAccess.enabled);
             document.documentElement.classList.toggle('vc-no-discussion', Boolean(chatAccess && chatAccess.hide_discussion));
+            document.documentElement.classList.toggle('vc-no-apidocs', !chatAccess || !chatAccess.api_docs);
             if (chatAccess) chatExtras(); // the page may already be fully drawn, so do not wait for its next change
         }).catch(function () { chatAsking = false; });
     }
@@ -345,6 +348,12 @@
             link.onclick = function () { goTo('/messages'); };
             var holder = bell.closest('.dropdown') || bell;
             holder.parentNode.insertBefore(link, holder);
+        }
+        if (location.pathname === '/api-documentation' && !chatAccess.api_docs) { goTo('/dashboard'); return; }
+        // Roles the app has no dashboard for land on an empty "contact an administrator" page; send them to their cases instead.
+        if ((location.pathname === '/' || location.pathname === '/dashboard') && document.querySelector('a[href="/cases"]')) {
+            var pc = document.querySelector('.page-content');
+            if (pc && pc.textContent.indexOf("contact an administrator if you don't see your dashboard") !== -1) { goTo('/cases'); return; }
         }
         if (location.pathname !== '/messages') return;
         if (!chatAccess.enabled) { goTo('/dashboard'); return; }

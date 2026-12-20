@@ -127,9 +127,11 @@ const ROLE_DEFAULT_PERMS = {
     'case-coordinator': ['view_cases', 'create_cases', 'update_cases_details', 'change_case_planner', 'can_comment_to_client', 'poke_case_members', 'view_case_activities', 'view_treatment_plans'],
     // Planners open a case and hand it to QC. Nothing else.
     'planner': ['view_cases', 'change_case_status'],
-    'qa': ['view_cases', 'change_case_status', 'can_comment_to_client', 'poke_case_members', 'view_case_activities', 'view_treatment_plans', 'view_treatment_plan_reviews', 'view_step_files', 'view_manufacturing', 'view_manufacturing_comments'],
+    // QC opens a case that has reached QC, reads its treatment plan, and marks it ready for manufacturing. Nothing else.
+    'qa': ['view_cases', 'change_case_status', 'view_treatment_plans'],
     'post-processing': ['view_cases', 'change_case_status', 'can_comment_to_client', 'poke_case_members', 'view_case_activities', 'view_treatment_plans', 'create_treatment_plans', 'edit_treatment_plans', 'view_treatment_plan_reviews', 'view_step_files', 'create_step_files', 'edit_step_files'],
-    'client': ['view_clients', 'view_sub_clients', 'can_have_sub_clients', 'view_cases', 'create_cases', 'update_cases_details', 'update_patient_details', 'delete_draft_cases', 'view_treatment_plans', 'evaluate_treatment_plans', 'view_step_files', 'update_step_file_status', 'view_manufacturing', 'view_manufacturing_comments', 'view_invoices', 'pay_invoices'],
+    // Doctors manage the sub clients of their own clinic; the clinic list itself is staff-only.
+    'client': ['view_sub_clients', 'create_sub_clients', 'edit_sub_clients', 'change_sub_clients_status', 'can_have_sub_clients', 'view_cases', 'create_cases', 'update_cases_details', 'update_patient_details', 'delete_draft_cases', 'view_treatment_plans', 'evaluate_treatment_plans', 'view_step_files', 'update_step_file_status', 'view_manufacturing', 'view_manufacturing_comments', 'view_invoices', 'pay_invoices'],
     'sub-client': ['view_cases', 'create_cases', 'update_cases_details', 'update_patient_details', 'delete_draft_cases', 'view_treatment_plans', 'evaluate_treatment_plans', 'view_step_files', 'update_step_file_status'],
     'vendor': ['view_vendors', 'view_cases', 'view_step_files', 'view_manufacturing', 'change_manufacturing_status', 'view_manufacturing_comments'],
     'accounts': ['view_invoices', 'create_invoices', 'generate_invoices', 'generate_sub_client_invoices', 'export_invoices', 'view_bank_accounts', 'create_bank_accounts', 'edit_bank_accounts', 'mark_invoices_paid', 'issue_invoices', 'cancel_invoices']
@@ -748,9 +750,7 @@ function createDatabase(customPath = null, options = {}) {
         const roleDefaults = roleRow
             ? parseJson(roleRow.permissions_json, ROLE_DEFAULT_PERMS[r.role_slug] || [])
             : (ROLE_DEFAULT_PERMS[r.role_slug] || []);
-        const permissions = extra.perms_custom && Array.isArray(storedPerms)
-            ? storedPerms
-            : Array.from(new Set([...(Array.isArray(storedPerms) ? storedPerms : []), ...(Array.isArray(roleDefaults) ? roleDefaults : [])]));
+        const permissions = Array.from(new Set([...(Array.isArray(storedPerms) ? storedPerms : []), ...(Array.isArray(roleDefaults) ? roleDefaults : [])]));
         const RESTRICTED_ASSOC_PERMS = new Set(['view_clients', 'view_sub_clients', 'create_sub_clients', 'edit_sub_clients', 'delete_sub_clients', 'change_sub_clients_status', 'can_have_sub_clients', 'pay_invoices']);
         const effectivePermissions = Boolean(r.see_only_own_uploads)
             ? permissions.filter(p => !RESTRICTED_ASSOC_PERMS.has(p))
@@ -1643,6 +1643,22 @@ function createDatabase(customPath = null, options = {}) {
                 setPerms('users', u.id, u.role_slug === 'planner' ? ROLE_DEFAULT_PERMS.planner : noAddress(u.permissions_json));
             }
             sqlite.prepare("INSERT OR REPLACE INTO portal_settings (key, value_json) VALUES ('r3_roles_v3', '\"1\"')").run();
+        });
+    }
+
+    // QC narrowed to three rights; doctors lose the clinic list and gain sub-client management.
+    if (!sqlite.prepare("SELECT value_json FROM portal_settings WHERE key = 'r3_roles_v4'").get()) {
+        runTransaction(() => {
+            const fix = (slug, json) => slug === 'qa' ? ROLE_DEFAULT_PERMS.qa
+                : slug === 'client' ? Array.from(new Set([...parseJson(json, []).filter(p => p !== 'view_clients'), 'create_sub_clients', 'edit_sub_clients', 'change_sub_clients_status']))
+                    : null;
+            for (const row of sqlite.prepare("SELECT id, name, permissions_json FROM roles WHERE name IN ('qa', 'client')").all()) {
+                sqlite.prepare('UPDATE roles SET permissions_json = ? WHERE id = ?').run(JSON.stringify(fix(row.name, row.permissions_json)), row.id);
+            }
+            for (const u of sqlite.prepare("SELECT id, role_slug, permissions_json FROM users WHERE role_slug IN ('qa', 'client') AND is_super_admin = 0").all()) {
+                sqlite.prepare('UPDATE users SET permissions_json = ? WHERE id = ?').run(JSON.stringify(fix(u.role_slug, u.permissions_json)), u.id);
+            }
+            sqlite.prepare("INSERT OR REPLACE INTO portal_settings (key, value_json) VALUES ('r3_roles_v4', '\"1\"')").run();
         });
     }
 

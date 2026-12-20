@@ -132,7 +132,12 @@ const login = async u => (await api('POST', '/api/auth/login', null, { username:
         assert.strictEqual(await setStatus(plannerT, 'check-plan-quality'), 200, 'planner sends case to QC');
         assert.strictEqual(await setStatus(plannerT, 'plan-qa-cleared'), 403, 'planner cannot clear QC');
         assert.strictEqual(await setStatus(coordT, 'in-planning'), 403, 'coordinator cannot change status');
-        assert.strictEqual(await setStatus(qcT, 'plan-qa-cleared'), 200, 'QC clears the plan');
+        assert.strictEqual(await setStatus(qcT, 'plan-qa-cleared'), 403, 'QC can only mark ready for manufacturing');
+        assert.strictEqual(await setStatus(qcT, 'start-manufacturing'), 200, 'QC marks the case ready for manufacturing');
+        const qcPerms = (await api('GET', '/api/auth/user', qcT)).json.permissions;
+        assert(qcPerms.includes('view_treatment_plans') && !qcPerms.some(p => /activit|step_files|manufacturing|comment|poke/.test(p)), 'QC holds no activity, step-file, manufacturing or discussion rights');
+        assert.strictEqual((await api('GET', '/api/cases/3/treatment-plans', qcT)).status, 200, 'QC reads treatment plans');
+        for (const part of ['comments', 'activities', 'step-files']) assert.strictEqual((await api('GET', '/api/cases/3/' + part, qcT)).status, 403, 'QC cannot read case ' + part);
         assert.strictEqual((await api('DELETE', '/api/cases/3', coordT)).status, 403, 'coordinator cannot delete a case');
         assert.strictEqual((await api('POST', '/api/cases/3/treatment-plans', plannerT, { title: 'no' })).status, 403, 'planner cannot upload a plan');
         assert.strictEqual((await api('POST', '/api/cases/3/treatment-plans', ppT, { title: 'PP plan' })).status, 201, 'post-processing uploads a plan');
@@ -156,15 +161,19 @@ const login = async u => (await api('POST', '/api/auth/login', null, { username:
         assert.strictEqual((await api('DELETE', '/api/cases/3/treatment-plans/' + ppPlan, adminT)).status, 403, 'plain admin cannot delete');
         const ppUser = (await api('GET', '/api/auth/user', ppT)).json;
         assert.strictEqual((await api('POST', '/api/permissions/' + ppUser.id + '/user', adminT, { permissions: ['delete_treatment_plans'] })).status, 403, 'plain admin cannot hand out permissions');
-        await api('POST', '/api/permissions/' + ppUser.id + '/user', admin, { permissions: ppUser.permissions.filter(p => p !== 'create_step_files').concat('delete_treatment_plans') });
+        // The permission page sends only the extra boxes ticked for that user; the role's rights must survive that save.
+        await api('POST', '/api/permissions/' + ppUser.id + '/user', admin, { permissions: ['delete_treatment_plans'] });
         assert.strictEqual((await api('DELETE', '/api/cases/3/treatment-plans/' + ppPlan, ppT)).status, 200, 'granted delete right works');
-        const rarForm2 = new FormData();
-        rarForm2.append('zip_file', new Blob([Buffer.concat([Buffer.from('526172211a0700', 'hex'), Buffer.alloc(32)])]), 'steps2.rar');
-        assert.strictEqual((await fetch(`${BASE}/api/cases/3/step-files`, { method: 'POST', headers: { Authorization: `Bearer ${ppT}` }, body: rarForm2 })).status, 403, 'removed right is really removed');
+        assert((await api('GET', '/api/auth/user', ppT)).json.permissions.includes('view_cases'), 'saving extras keeps the rights from the role');
         assert((await api('GET', '/api/cases/3/activities', ppT)).text.includes('Uploaded step file steps.rar'), 'upload history names the file');
         // QC: a lone QC sees every case; with two, each sees only the cases assigned to them.
         const caseIds = async tok => (await api('GET', '/api/cases?per_page=50', tok)).json.data.map(c => c.id);
-        assert((await caseIds(qcT)).length > 1, 'only QC sees all cases');
+        const qcSeen = await caseIds(qcT);
+        const allCases = (await api('GET', '/api/cases?per_page=50', admin)).json.data;
+        assert(qcSeen.length > 0 && qcSeen.every(id => !['newly-created', 'in-planning', 'awaiting-doc-input'].includes(allCases.find(c => c.id === id).status.value)), 'a lone QC sees every case that has reached QC, and none before');
+        const early = allCases.find(c => c.status.value === 'in-planning' || c.status.value === 'newly-created');
+        assert.strictEqual((await api('GET', '/api/cases/' + early.id, qcT)).status, 403, 'QC cannot open a case that is not ready for QC');
+        await api('PATCH', '/api/cases/1/status', admin, { status: 'check-plan-quality' });
         const qc2 = (await api('POST', '/api/users', admin, { username: 'qc2_t', email: 'qc2_t@example.com', first_name: 'T', last_name: 'T', password: PASS, password_confirmation: PASS, role: 'qa' })).json.data.id;
         assert.strictEqual((await api('PATCH', '/api/cases/1/assign-qa', coordT, { qa_id: qc2 })).status, 200, 'coordinator assigns a case to QC');
         assert.deepStrictEqual(await caseIds(await login('qc2_t')), [1], 'QC sees only its assigned case');
@@ -185,6 +194,16 @@ const login = async u => (await api('POST', '/api/auth/login', null, { username:
         const polled = (await api('GET', '/api/chat/poll?after=' + cursor, coordT)).json.data;
         assert(polled.length === 1 && polled[0].message === 'poll me', 'new chat message is delivered by the poll');
         assert.strictEqual((await api('GET', '/api/chat/poll?after=' + cursor, doc)).json.data.length, 0, 'poll returns only messages sent to me');
+        // Doctors: no clinic list right; they manage docSub clients of their own clinic only.
+        const docPerms = (await api('GET', '/api/auth/user', doc)).json.permissions;
+        assert(!docPerms.includes('view_clients') && docPerms.includes('create_sub_clients'), 'doctor has sub-client rights but not the clinic list');
+        const docSub = await api('POST', '/api/sub-clients', doc, { client_name: 'Doc Sub', parent_id: 2 });
+        assert.strictEqual(docSub.status, 200, 'doctor creates a docSub client');
+        assert.strictEqual(docSub.json.data.parent_client_id, 1, 'it always lands in the doctor\'s own clinic');
+        assert.strictEqual((await api('PUT', '/api/sub-clients/' + docSub.json.data.id, doc, { name: 'Doc Sub 2' })).status, 200, 'doctor edits it');
+        const docB = await login('doctor_b');
+        assert.strictEqual((await api('PUT', '/api/sub-clients/' + docSub.json.data.id, docB, { name: 'x' })).status, 403, 'a doctor of another clinic cannot touch it');
+        assert(!(await api('GET', '/api/sub-clients', docB)).json.data.some(x => x.id === docSub.json.data.id), 'nor see it');
         // Chat permissions: planners have no chat, only the super admin edits who may chat with whom, and a typed file link unlocks nothing.
         assert.strictEqual((await api('GET', '/api/chat', plannerT)).status, 403, 'planner has no chat');
         assert.strictEqual((await api('POST', '/api/chat', admin, { receiver_id: 3, message: 'x' })).status, 403, 'nobody can message a planner');
