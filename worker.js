@@ -128,6 +128,9 @@ async function batchD1Statements(d1, stmts, chunkSize = 40) {
 async function runD1SchemaAndBackfill(d1, db) {
   const schemaStmts = db.getSchemaStatements(true);
   await batchD1Statements(d1, schemaStmts.map(s => d1.prepare(s)), 15);
+  for (const m of db.COLUMN_MIGRATIONS) {
+    try { await d1.prepare(m).run(); } catch (e) {} // already applied
+  }
   const countRow = await d1.prepare('SELECT COUNT(*) AS cnt FROM users').first();
   if (Number(countRow?.cnt || 0) === 0) {
     const dump = db.exportTableDump(D1_SYNC_TABLES);
@@ -143,7 +146,7 @@ async function runD1SchemaAndBackfill(d1, db) {
       }
     }
     await batchD1Statements(d1, insStmts);
-    return;
+    return true;
   }
 
   // Reconcile DO startup migrations (e.g. r2_perms_v4, r2_perms_v5, r2_admin_email_v1) that ran before D1 write sync was armed.
@@ -206,7 +209,11 @@ export class VcConnectDurableObject extends DurableObject {
                 initialHydrateRows[t] = results[idx]?.results || [];
               });
             }
-          } catch (e) {}
+          } catch (e) {
+            // Only a brand-new D1 (no schema yet) may fall through to seeding; any other read error must fail the boot,
+            // or the Durable Object would seed demo data over a live database.
+            if (!/no such table/i.test(String(e?.message || e))) throw e;
+          }
         }
 
         const bindD1Statements = stmts => stmts.map(([sql, params]) => {
@@ -239,7 +246,8 @@ export class VcConnectDurableObject extends DurableObject {
         });
 
         if (d1) {
-          await runD1SchemaAndBackfill(d1, db);
+          // A full backfill already copied the seed rows; replaying the queued seed INSERTs would hit primary-key conflicts.
+          if (await runD1SchemaAndBackfill(d1, db)) pendingStartupWrites = [];
           this.d1Ready = true;
           if (pendingStartupWrites.length > 0) {
             const startupPrepared = bindD1Statements(pendingStartupWrites);
@@ -283,7 +291,8 @@ export default {
       return Response.redirect(`https://velourcareortho.online${pathname}${url.search}`, 301);
     }
 
-    if (pathname.startsWith('/api/_internal/')) {
+    // Express routes are case-insensitive, so compare lowercased; and a browser must never be able to send the edge-only header.
+    if (pathname.toLowerCase().startsWith('/api/_internal/') || request.headers.has('x-vc-internal-edge')) {
       const headers = new Headers({ 'Content-Type': 'application/json' });
       applySecurityHeaders(headers);
       return new Response(JSON.stringify({ message: 'Not found.' }), { status: 404, headers });
@@ -313,6 +322,7 @@ export default {
       pathname.startsWith('/sanctum/') ||
       pathname.startsWith('/broadcasting/') ||
       pathname.startsWith('/uploads/') ||
+      pathname.startsWith('/storage/uploads/') ||
       pathname === '/simulation' ||
       pathname === '/simulation.html' ||
       pathname.startsWith('/simulation/');
@@ -327,7 +337,7 @@ export default {
       }
       if (pathname.startsWith('/assets/')) {
         const base = pathname.split('/').pop() || '';
-        const noCacheBundle = base === 'forgot-password-By95susP.js' || base === 'index-5EUXN9UG.js' || base === 'vc-portal-runtime.js';
+        const noCacheBundle = base === 'forgot-password-By95susP.js' || base === 'index-5EUXN9UG.js' || base === 'vc-portal-runtime.js' || base === 'vc-simulation.js';
         const cacheControl = noCacheBundle
           ? 'no-cache, must-revalidate'
           : (HASHED_ASSET_RE.test(base)
@@ -446,7 +456,7 @@ export default {
       const commitReq = new Request(new URL(`/api/_internal/commit-attachments/${caseParam}`, url).toString(), {
         method: 'POST',
         headers: commitHeaders,
-        body: JSON.stringify({ files: uploadedMeta })
+        body: JSON.stringify({ files: uploadedMeta, file_type: String(formData.get('file_type') || '') })
       });
       return stub.fetch(commitReq);
     }

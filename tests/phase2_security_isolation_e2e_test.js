@@ -250,7 +250,7 @@ async function runSuite() {
         await rawRequest('/api/cases', 'GET', docB2.bearer);
         await rawRequest('/api/auth/logout', 'POST', docB2.bearer);
         const docAProfile = await rawRequest('/api/profile', 'GET', docA2.bearer);
-        check('2.25 Concurrent sessions never mix profiles or crash on peer logout', docAProfile.status === 200 && docAProfile.data?.data?.id === 2 && docAProfile.data?.data?.username === 'doctor', `status=${docAProfile.status}, id=${docAProfile.data?.data?.id}`);
+        check('2.25 Concurrent sessions never mix profiles or crash on peer logout', docAProfile.status === 200 && docAProfile.data?.data?.user?.id === 2 && docAProfile.data?.data?.username === 'doctor', `status=${docAProfile.status}, user.id=${docAProfile.data?.data?.user?.id}`);
 
         // Associate Doctor (see_only_own_uploads)
         await rawRequest('/api/profile', 'PUT', assocA.bearer, { see_only_own_uploads: false, client_id: 2, client: { id: 2 } });
@@ -436,7 +436,7 @@ async function runSuite() {
         if (newCase) {
             const upNew = await multipartUpload(`/api/cases/${newCase.id}/attachments`, 'attachment', 'amira-scan.zip', validZipBytes, 'application/zip', docA.bearer);
             const getNew = await rawRequest(`/api/cases/${newCase.id}`, 'GET', docA.bearer);
-            const hasUploadedAttachment = (getNew.data?.data?.attachments || []).some(a => a.name === 'amira-scan.zip');
+            const hasUploadedAttachment = Object.values(getNew.data?.data?.attachments || {}).flat().some(a => a.name === 'amira-scan.zip');
             check('6.3 Uploaded attachment persists on GET /api/cases/:id', upNew.status === 200 && hasUploadedAttachment, `count=${getNew.data?.data?.attachments?.length}`);
 
             const postEdit = await rawRequest(`/api/cases/${newCase.id}`, 'POST', docA.bearer, { chief_complaint: 'Updated via POST' });

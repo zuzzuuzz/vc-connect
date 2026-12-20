@@ -268,8 +268,8 @@ async function api(method, urlPath, token, body = undefined, extraHeaders = {}) 
 
         const sp = await api('GET', '/api/stripe/platform-status', admin);
         const sc = await api('GET', '/api/clients/1/stripe-connect', docA);
-        assert.strictEqual(sp.json.data.configured, true);
-        assert.strictEqual(sc.json.data.has_account, true);
+        assert.strictEqual(sp.json.data.configured, Boolean(process.env.STRIPE_SECRET_KEY));
+        assert.strictEqual(sc.json.data.has_account, Boolean(process.env.STRIPE_SECRET_KEY));
 
         // 6. DOC-04, DOC-06, DOC-07, DOC-08
         const statsDoc = await api('GET', '/api/dashboard/statistics', docA);

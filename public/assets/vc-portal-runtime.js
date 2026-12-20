@@ -180,12 +180,20 @@
         } catch (e) {}
     }
 
+    // 5. /profile and /profile/edit only have layouts for clinic and lab users; staff would see a blank page, so send them to Account Settings.
+    function redirectEmptyProfile() {
+        if (!/^\/profile(\/edit)?\/?$/.test(window.location.pathname)) return;
+        var w = document.querySelector('.profile-wrapper');
+        if (w && !w.firstElementChild) window.location.replace('/profile/account-settings');
+    }
+
     function installBrandingObserver() {
         var target = document.getElementById('app') || document.body;
         if (!target) return;
         scrubLegacyBranding(target);
         if (window.MutationObserver) {
             var obs = new MutationObserver(function (mutations) {
+                redirectEmptyProfile();
                 for (var i = 0; i < mutations.length; i++) {
                     var m = mutations[i];
                     if (m.type === 'characterData' && m.target && m.target.nodeValue && LEGACY_BRAND_RE.test(m.target.nodeValue)) {

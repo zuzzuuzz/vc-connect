@@ -109,7 +109,8 @@
         setText('stageLabel', `Stage 01 / ${String(totalSteps).padStart(2, '0')}`);
 
         const plans = Array.isArray(c.treatment_plans) ? c.treatment_plans : [];
-        const contacts = plans[0]?.plan_document_data?.ipr_contacts || [];
+        const plan = plans.find(p => p.status?.value === 'approved') || plans[plans.length - 1];
+        const contacts = plan?.plan_document_data?.ipr_contacts || [];
         renderIprRows(contacts);
         return c;
     }

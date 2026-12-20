@@ -71,7 +71,7 @@ function restoreBackup(backupFilePath, dbInstance = null) {
 }
 
 if (require.main === module) {
-    const backupsDir = path.join(typeof __dirname === 'string' ? __dirname : '/bundle', '..', 'backups');
+    const backupsDir = require('./backup.js').resolveBackupsDir();
     const files = fs.readdirSync(backupsDir).filter(f => f.endsWith('.json'));
     if (files.length === 0) {
         console.error('No backup files found in /backups.');

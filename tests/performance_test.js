@@ -63,7 +63,8 @@ async function run() {
     }
 
     // 2. Static asset caching headers (immutable / 1 year)
-    const cacheCtrl = assetRes.headers['cache-control'] || '';
+    // The entry bundle index-5EUXN9UG.js is deliberately no-cache (it is patched in place), so check a hashed vendor chunk.
+    const cacheCtrl = (await req('/assets/vendor-Cqm5GSvB.js')).headers['cache-control'] || '';
     console.log(`2. Static Asset Cache-Control: "${cacheCtrl}"`);
     if (!cacheCtrl.includes('max-age') || !cacheCtrl.includes('31536000')) {
         console.error('   ❌ Expected Cache-Control with max-age=31536000/immutable, got:', cacheCtrl);

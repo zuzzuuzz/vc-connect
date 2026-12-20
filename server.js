@@ -38,6 +38,8 @@ function getDummyAuthPad() {
     if (!dummyAuthPad) dummyAuthPad = hashPasswordSync('dummy-constant-time-pad');
     return dummyAuthPad;
 }
+// Vendors keep a case through shipping, otherwise it vanishes the moment they mark it ready-to-ship.
+const VENDOR_VISIBLE_STATUSES = ['plan-step-files-ready', 'start-manufacturing', 'in-manufacturing', 'ready-to-ship', 'package-in-transit', 'package-delivered'];
 const PUBLIC_SAMPLE_UPLOADS = new Set(['sample-treatment-models.zip', 'sample-treatment-container.o3c', 'velourcare-ipr-chart-sample.pdf', 'sample-ipr-chart-protocol.pdf']);
 
 // ==========================================
@@ -123,6 +125,24 @@ function escapeLike(str) {
         out += ch;
     }
     return out;
+}
+
+// Search/filter/sort for the simple list pages. The UI sends search[all], filters[key], sort[field], sort[direction].
+function listQuery(query, { searchCols = [], filters = {}, sortCols = [], base = [], baseParams = [] } = {}) {
+    const where = [...base];
+    const params = [...baseParams];
+    const q = typeof query['search[all]'] === 'string' ? query['search[all]'].trim().toLowerCase() : '';
+    if (q && searchCols.length) {
+        where.push('(' + searchCols.map(c => `LOWER(COALESCE(${c},'')) LIKE ? ESCAPE '!'`).join(' OR ') + ')');
+        searchCols.forEach(() => params.push(`%${escapeLike(q)}%`));
+    }
+    for (const [key, col] of Object.entries(filters)) {
+        const v = query[`filters[${key}]`];
+        if (typeof v === 'string' && v !== '') { where.push(`${col} = ?`); params.push(v); }
+    }
+    const sortCol = sortCols.includes(query['sort[field]']) ? query['sort[field]'] : 'id';
+    const dir = String(query['sort[direction]'] || '').toLowerCase() === 'desc' ? 'DESC' : 'ASC';
+    return { whereSql: where.length ? 'WHERE ' + where.join(' AND ') : '', params, orderSql: `ORDER BY ${sortCol} ${dir}, id ${dir}` };
 }
 
 // Authoritative Server-Side Billing Catalog (values in AED minor units: fils)
@@ -856,7 +876,7 @@ function canUser(user, action, resource = null) {
         const userClientId = Number(user.client_id || (user.client && user.client.id));
         const resClientId = Number(resource.client_id || (resource.client && resource.client.id));
         if (!userClientId || !resClientId || userClientId !== resClientId) return false;
-        if (user.see_only_own_uploads || user.role_slug === 'associate-doctor') {
+        if (user.see_only_own_uploads || user.role_slug === 'associate-doctor' || role === 'sub-client') {
             return isOwnUpload(user, resource);
         }
         return true;
@@ -865,7 +885,7 @@ function canUser(user, action, resource = null) {
     if (perm === 'Assigned') {
         if (!resource) return true;
         const statusVal = (typeof resource.status === 'object' && resource.status) ? (resource.status.value || resource.status.name) : (resource.status_value || resource.status);
-        return statusVal === 'in-manufacturing' || statusVal === 'plan-step-files-ready' || Number(resource.vendor_id) === Number(user.id);
+        return VENDOR_VISIBLE_STATUSES.includes(statusVal) || Number(resource.vendor_id) === Number(user.id);
     }
 
     if (perm === 'Y_invoices') {
@@ -885,7 +905,7 @@ function canAccessCase(user, caseRow, action = 'view_all_cases') {
 function canAccessClient(user, clientId) {
     if (!user) return false;
     const role = getUserRole(user);
-    if (role === 'super-admin' || role === 'admin' || role === 'planner' || role === 'accounts') return true;
+    if (['super-admin', 'admin', 'case-coordinator', 'planner', 'accounts'].includes(role)) return true;
     if (role === 'client' || role === 'sub-client') {
         return Number(user.client_id) === Number(clientId);
     }
@@ -942,7 +962,7 @@ function resolveAuthUser(req) {
     }
 
     const userRow = db.sqlite.prepare('SELECT * FROM users WHERE id = ?').get(sess.user_id);
-    if (!userRow || ['inactive', 'disabled', 'suspended'].includes(userRow.status_value)) {
+    if (!userRow || ['inactive', 'disabled', 'suspended'].includes(userRow.status_value) || clinicIsBlocked(userRow.role_slug, userRow.client_id)) {
         db.sqlite.prepare('DELETE FROM sessions WHERE token = ?').run(token);
         return null;
     }
@@ -981,6 +1001,13 @@ function isPublicApiPath(reqPath) {
         reqPath.startsWith('/api/auth/portal/') ||
         reqPath.startsWith('/api/public/client-branding/') ||
         reqPath.startsWith('/api/public/');
+}
+
+// A clinic set to anything but active (banned, inactive, suspended) takes its doctors and branch users with it.
+function clinicIsBlocked(roleSlug, clientId) {
+    if (!['client', 'sub-client'].includes(roleSlug) || !clientId) return false;
+    const row = db.sqlite.prepare('SELECT status_json FROM clients WHERE id = ?').get(Number(clientId));
+    return ['banned', 'inactive', 'suspended', 'disabled'].includes(String(db.parseJson(row?.status_json, {}).value || '').toLowerCase());
 }
 
 app.use((req, res, next) => {
@@ -1042,9 +1069,17 @@ function loadCaseParam(paramName = 'id') {
         if (!row) {
             return res.status(404).json({ message: `Case #${raw} not found.` });
         }
-        req.caseRow = db.mapCaseRow(row);
+        req.caseRow = hidePatientContact(req.user, db.mapCaseRow(row));
         next();
     };
+}
+
+// A lab makes aligners; it gets the patient's name and clinical data, never their contact or ID details.
+function hidePatientContact(user, c) {
+    if (getUserRole(user) !== 'vendor' || !c) return c;
+    for (const k of ['patient_email', 'patient_phone', 'patient_national_id', 'patient_address']) c[k] = null;
+    if (c.patient) Object.assign(c.patient, { email: null, phone: null, nationalId: null, address: null });
+    return c;
 }
 
 function requireCaseAccess(action = 'view_all_cases', paramName = 'id') {
@@ -1093,13 +1128,13 @@ function buildCaseScopeSql(user, { alias = '', applyMyCasesOnly = false } = {}) 
         clauses.push(`${pfx}client_id = ?`);
         params.push(clientId);
 
-        if (user.see_only_own_uploads || user.role_slug === 'associate-doctor' || applyMyCasesOnly) {
+        if (user.see_only_own_uploads || user.role_slug === 'associate-doctor' || role === 'sub-client' || applyMyCasesOnly) {
             const uid = Number(user.id);
             clauses.push(`(${pfx}created_by = ? OR ${pfx}uploader_id = ? OR ${pfx}doctor_id = ?)`);
             params.push(uid, uid, uid);
         }
     } else if (role === 'vendor') {
-        clauses.push(`(${pfx}status_value IN ('in-manufacturing', 'plan-step-files-ready') OR ${pfx}vendor_id = ?)`);
+        clauses.push(`(${pfx}status_value IN (${VENDOR_VISIBLE_STATUSES.map(v => `'${v}'`).join(', ')}) OR ${pfx}vendor_id = ?)`);
         params.push(Number(user.id));
     }
 
@@ -1123,7 +1158,7 @@ app.get(['/simulation/:caseId', '/simulation', '/simulation.html'], (req, res) =
             ? db.sqlite.prepare('SELECT * FROM cases WHERE id = ? AND is_archived = 0').get(Number(raw))
             : db.sqlite.prepare('SELECT * FROM cases WHERE LOWER(case_id) = LOWER(?) AND is_archived = 0').get(raw);
         if (!row) return res.status(404).json({ message: 'Case not found.' });
-        const mapped = db.mapCaseRow(row);
+        const mapped = hidePatientContact(req.user, db.mapCaseRow(row));
         if (!canAccessCase(req.user, mapped, 'view_all_cases')) {
             return res.status(404).json({ message: 'Case not found.' });
         }
@@ -1218,10 +1253,11 @@ app.post(['/api/auth/login', '/api/auth/portal/:tenantSlug/login'], async (req, 
 
     const tenantSlug = req.params.tenantSlug ? String(req.params.tenantSlug).trim().toLowerCase() : null;
     if (user && tenantSlug && !user.is_super_admin && user.role_slug !== 'admin') {
-        const clientUri = user.assigned_role_modal?.login_uri?.toLowerCase();
-        const clientPrefix = user.client?.case_id_prefix?.toLowerCase();
-        const clientId = String(user.client_id || '');
-        if (clientUri !== tenantSlug && clientPrefix !== tenantSlug && clientId !== tenantSlug) {
+        // Accept every slug the branding route above resolves, or a branded page loads but login always fails.
+        const c = user.client || {};
+        const accepted = [user.assigned_role_modal?.login_uri, c.case_id_prefix, c.login_uri, c.name && c.name.toLowerCase().replace(/[^a-z0-9]+/g, '-'), user.client_id]
+            .filter(Boolean).map(v => String(v).toLowerCase());
+        if (!accepted.includes(tenantSlug)) {
             user = null;
         }
     }
@@ -1245,7 +1281,7 @@ app.post(['/api/auth/login', '/api/auth/portal/:tenantSlug/login'], async (req, 
     }
 
     const statusVal = typeof user.status === 'object' ? user.status.value : user.status;
-    if (['inactive', 'disabled', 'suspended'].includes(String(statusVal).toLowerCase())) {
+    if (['inactive', 'disabled', 'suspended'].includes(String(statusVal).toLowerCase()) || clinicIsBlocked(user.role_slug, user.client_id)) {
         return res.status(403).json({
             success: false,
             message: 'Your account is disabled. Please contact your administrator.',
@@ -1355,10 +1391,7 @@ app.post(['/api/auth/forgot-password', '/api/auth/portal/:tenantSlug/forgot-pass
                 await sendTransactionalEmail({ to: cleanEmail, ...mail });
             } catch (err) {
                 console.error('Password reset email send failed:', err?.message || err);
-                return res.status(503).json({
-                    success: false,
-                    message: 'Unable to send password reset email right now. Please verify email service configuration or try again shortly.'
-                });
+                // fall through to the generic reply: a 503 here would reveal that the address is registered
             }
             db.insertAuditLog({ user, action: 'PASSWORD_RESET_REQUESTED', details: 'Password reset requested', ip: req.ip });
         }
@@ -1492,9 +1525,32 @@ app.post('/api/auth/user/locale', requireAuth, (req, res) => {
 function buildProfilePayload(user) {
     const clean = serializeUser(user);
     const c = user.client && typeof user.client === 'object' ? user.client : {};
+    // The profile pages treat this object as the clinic (or lab) and call /clients/:id/... or /vendors/:id/... with its id,
+    // so it must be the clinic/lab id, not the user id. The user itself is nested under .user.
+    const role = getUserRole(user);
+    let profileId = user.id;
+    let services;
+    if ((role === 'client' || role === 'sub-client') && c.id) {
+        profileId = c.id;
+    } else if (role === 'vendor') {
+        // shortcut: lab users are not linked to a vendors row; match by email, else the first lab. Add vendors.user_id when a second lab is onboarded.
+        const v = db.sqlite.prepare('SELECT id, services_json FROM vendors WHERE LOWER(email) = LOWER(?)').get(String(user.email || '')) ||
+            db.sqlite.prepare('SELECT id, services_json FROM vendors ORDER BY id ASC LIMIT 1').get();
+        if (v) { profileId = v.id; services = db.parseJson(v.services_json, []); }
+    }
+    // For clinic logins the profile pages read the clinic's own details from this object, so they must win over the user's.
+    const clinicFields = {};
+    if ((role === 'client' || role === 'sub-client') && c.id) {
+        const full = db.mapClientRow(db.sqlite.prepare('SELECT * FROM clients WHERE id = ?').get(c.id)) || {};
+        for (const k of ['country', 'timezone', 'business_hours', 'website_url', 'dashboard_url', 'bio', 'created_at', 'last_case_number']) {
+            if (full[k] !== undefined && full[k] !== null && full[k] !== '') clinicFields[k] = full[k];
+        }
+        if (full.language) clinicFields.preferred_language = full.language;
+    }
     return {
         ...c,
-        id: user.id,
+        ...(services ? { services } : {}),
+        id: profileId,
         name: user.name,
         first_name: user.first_name,
         last_name: user.last_name,
@@ -1521,6 +1577,7 @@ function buildProfilePayload(user) {
         is_manufacturing_active: c.is_manufacturing_active || 'NO',
         is_sub_clients_allowed: c.is_sub_clients_allowed || 'NO',
         timezone: 'Asia/Dubai (UTC+4)',
+        ...clinicFields,
         user: clean
     };
 }
@@ -1657,6 +1714,23 @@ app.get('/api/permissions/:id/role', requirePermission('manage_users_roles'), (r
     res.json({ data: perms, permissions: perms });
 });
 
+// Only a super admin may create, change or remove a super admin, and the last active one can never be removed.
+function guardSuperAdmin(req, res, next) {
+    const body = req.body || {};
+    const target = req.params.id ? db.sqlite.prepare('SELECT id, is_super_admin FROM users WHERE id = ?').get(parseInt(req.params.id, 10)) : null;
+    const role = [body.role, body.role_slug, body.role?.slug, body.role?.value].find(v => typeof v === 'string');
+    if (!req.user.is_super_admin && (target?.is_super_admin || role === 'super-admin')) {
+        return res.status(403).json({ success: false, message: 'Only a super administrator may manage super administrator accounts.' });
+    }
+    const removes = req.method === 'DELETE' || (role !== undefined && role !== 'super-admin')
+        || (req.path.endsWith('/update-status') && String(body.status || '').trim().toLowerCase() !== 'active');
+    if (target?.is_super_admin && removes) {
+        const others = db.sqlite.prepare("SELECT COUNT(*) AS c FROM users WHERE is_super_admin = 1 AND status_value = 'active' AND id != ?").get(target.id).c;
+        if (others === 0) return res.status(409).json({ success: false, message: 'Cannot remove the last super administrator.' });
+    }
+    next();
+}
+
 app.post('/api/permissions/:id/role', requirePermission('manage_users_roles'), (req, res) => {
     const roleId = parseInt(req.params.id, 10);
     const roleRow = db.sqlite.prepare('SELECT * FROM roles WHERE id = ?').get(roleId);
@@ -1675,7 +1749,7 @@ app.get('/api/permissions/:id/user', requirePermission('manage_users_roles'), (r
     res.json({ data: userPerms });
 });
 
-app.post('/api/permissions/:id/user', requirePermission('manage_users_roles'), (req, res) => {
+app.post('/api/permissions/:id/user', requirePermission('manage_users_roles'), guardSuperAdmin, (req, res) => {
     const userId = parseInt(req.params.id, 10);
     const userRow = db.sqlite.prepare('SELECT * FROM users WHERE id = ?').get(userId);
     if (!userRow) return res.status(404).json({ message: 'User not found.' });
@@ -1708,8 +1782,9 @@ app.get('/api/roles/:id', requirePermission('manage_users_roles'), (req, res) =>
 
 app.get('/api/roles', requirePermission('manage_users_roles'), (req, res) => {
     const { page, perPage, offset } = paginateParams(req.query);
-    const total = db.sqlite.prepare('SELECT COUNT(*) AS cnt FROM roles').get().cnt;
-    const rows = db.sqlite.prepare('SELECT * FROM roles ORDER BY id ASC LIMIT ? OFFSET ?').all(perPage, offset);
+    const lq = listQuery(req.query, { searchCols: ['name', 'label'], sortCols: ['id', 'name', 'label', 'created_at'] });
+    const total = db.sqlite.prepare(`SELECT COUNT(*) AS cnt FROM roles ${lq.whereSql}`).get(...lq.params).cnt;
+    const rows = db.sqlite.prepare(`SELECT * FROM roles ${lq.whereSql} ${lq.orderSql} LIMIT ? OFFSET ?`).all(...lq.params, perPage, offset);
     const data = rows.map(r => {
         const perms = db.parseJson(r.permissions_json, []);
         return {
@@ -1781,8 +1856,9 @@ app.get('/api/users/filter-options', requirePermission('manage_users_roles'), (r
 
 app.get('/api/users', requirePermission('manage_users_roles'), (req, res) => {
     const { page, perPage, offset } = paginateParams(req.query);
-    const total = db.sqlite.prepare('SELECT COUNT(*) AS cnt FROM users').get().cnt;
-    const rows = db.sqlite.prepare('SELECT * FROM users ORDER BY id ASC LIMIT ? OFFSET ?').all(perPage, offset);
+    const lq = listQuery(req.query, { searchCols: ['name', 'username', 'email', 'phone'], filters: { role: 'role_slug', status: 'status_value', gender: 'gender' }, sortCols: ['id', 'name', 'full_name', 'username', 'email', 'role_slug', 'created_at'] });
+    const total = db.sqlite.prepare(`SELECT COUNT(*) AS cnt FROM users ${lq.whereSql}`).get(...lq.params).cnt;
+    const rows = db.sqlite.prepare(`SELECT * FROM users ${lq.whereSql} ${lq.orderSql} LIMIT ? OFFSET ?`).all(...lq.params, perPage, offset);
     const mappedUsers = rows.map(r => {
         const u = serializeUser(db.mapUserRow(r));
         return {
@@ -1836,7 +1912,7 @@ app.get('/api/users/:id', requirePermission('manage_users_roles'), (req, res) =>
     });
 });
 
-app.post('/api/users', requirePermission('manage_users_roles'), async (req, res) => {
+app.post('/api/users', requirePermission('manage_users_roles'), guardSuperAdmin, async (req, res) => {
     const body = req.body || {};
     const uStr = scalarStr(body.username, 100, '');
     const eStr = scalarStr(body.email, 160, '');
@@ -1904,7 +1980,7 @@ app.post('/api/users', requirePermission('manage_users_roles'), async (req, res)
     }
 });
 
-app.put('/api/users/:id', requirePermission('manage_users_roles'), (req, res) => {
+app.put('/api/users/:id', requirePermission('manage_users_roles'), guardSuperAdmin, (req, res) => {
     const userId = parseInt(req.params.id, 10);
     const existing = db.sqlite.prepare('SELECT * FROM users WHERE id = ?').get(userId);
     if (!existing) return res.status(404).json({ success: false, message: 'User not found' });
@@ -1958,7 +2034,7 @@ app.put('/api/users/:id', requirePermission('manage_users_roles'), (req, res) =>
     res.json({ success: true, message: 'User updated successfully', data: serializeUser(updated) });
 });
 
-app.delete('/api/users/:id', requirePermission('manage_users_roles'), (req, res) => {
+app.delete('/api/users/:id', requirePermission('manage_users_roles'), guardSuperAdmin, (req, res) => {
     const userId = parseInt(req.params.id, 10);
     if (userId === req.user.id) {
         return res.status(400).json({ success: false, message: 'Cannot delete your own active admin account.' });
@@ -1973,7 +2049,7 @@ app.delete('/api/users/:id', requirePermission('manage_users_roles'), (req, res)
     res.json({ success: true, message: 'User deleted successfully' });
 });
 
-app.post('/api/users/:id/update-role', requirePermission('manage_users_roles'), (req, res) => {
+app.post('/api/users/:id/update-role', requirePermission('manage_users_roles'), guardSuperAdmin, (req, res) => {
     const userId = parseInt(req.params.id, 10);
     const existing = db.sqlite.prepare('SELECT * FROM users WHERE id = ?').get(userId);
     if (!existing) return res.status(404).json({ success: false, message: 'User not found' });
@@ -1989,13 +2065,16 @@ app.post('/api/users/:id/update-role', requirePermission('manage_users_roles'), 
     res.json({ success: true, message: 'User role updated successfully', data: serializeUser(updated) });
 });
 
-app.patch('/api/users/:id/update-status', requirePermission('manage_users_roles'), (req, res) => {
+app.patch('/api/users/:id/update-status', requirePermission('manage_users_roles'), guardSuperAdmin, (req, res) => {
     const userId = parseInt(req.params.id, 10);
     const existing = db.sqlite.prepare('SELECT * FROM users WHERE id = ?').get(userId);
     if (!existing) return res.status(404).json({ success: false, message: 'User not found' });
     const val = String(req.body?.status || '').trim().toLowerCase();
     if (!['active', 'inactive', 'pending', 'suspended', 'disabled'].includes(val)) {
         return res.status(400).json({ success: false, message: 'Invalid status value.' });
+    }
+    if (userId === req.user.id && val !== 'active') {
+        return res.status(400).json({ success: false, message: 'You cannot deactivate your own account.' });
     }
     const statusObj = {
         label: val.replace(/\b\w/g, l => l.toUpperCase()),
@@ -2015,7 +2094,7 @@ app.patch('/api/users/:id/update-status', requirePermission('manage_users_roles'
     res.json({ success: true, message: 'User status updated', data: serializeUser(updated) });
 });
 
-app.post('/api/users/:id/send-reset-password-request', requirePermission('manage_users_roles'), async (req, res) => {
+app.post('/api/users/:id/send-reset-password-request', requirePermission('manage_users_roles'), guardSuperAdmin, async (req, res) => {
     const userId = parseInt(req.params.id, 10);
     const userRow = db.sqlite.prepare('SELECT * FROM users WHERE id = ?').get(userId);
     if (!userRow) return res.status(404).json({ message: 'User not found.' });
@@ -2044,7 +2123,7 @@ app.post('/api/users/:id/send-reset-password-request', requirePermission('manage
     res.json({ success: true, message: 'Password reset link sent successfully' });
 });
 
-app.patch('/api/users/:id/change-password', requirePermission('manage_users_roles'), async (req, res) => {
+app.patch('/api/users/:id/change-password', requirePermission('manage_users_roles'), guardSuperAdmin, async (req, res) => {
     const userId = parseInt(req.params.id, 10);
     const userRow = db.sqlite.prepare('SELECT * FROM users WHERE id = ?').get(userId);
     if (!userRow) return res.status(404).json({ message: 'User not found.' });
@@ -2098,13 +2177,16 @@ app.get('/api/dashboard/statistics', requireAuth, (req, res) => {
         selected_year: Number(selectedYear) || Number(currentYear)
     };
     const yearsSet = new Set([Number(currentYear)]);
+    const statusTally = {};
     if (!scope.empty) {
         const rows = db.sqlite.prepare(`SELECT status_value, category, COALESCE(upper_aligners, 0) + COALESCE(lower_aligners, 0) AS aligners, created_at FROM cases WHERE ${scope.sql}`).all(...scope.params);
         for (const r of rows) {
             caseCounts.total_cases += 1;
             caseCounts.total_on_time += 1;
-            caseCounts.total_aligners += Number(r.aligners) || 0;
+            // The 'Cases By Category' chart reads this as the number of aligner cases, not aligner trays.
+            if (r.category !== 'Refinements' && r.category !== 'Retainers') caseCounts.total_aligners += 1;
             const st = r.status_value || '';
+            statusTally[st] = (statusTally[st] || 0) + 1;
             if (r.category === 'Refinements') caseCounts.total_refinements += 1;
             if (r.category === 'Retainers') caseCounts.total_retainers += 1;
             if (st === 'newly-created') { caseCounts.newly_created += 1; caseCounts.tp_new += 1; }
@@ -2139,6 +2221,9 @@ app.get('/api/dashboard/statistics', requireAuth, (req, res) => {
     }
     caseCounts.available_years = Array.from(yearsSet).sort((a, b) => b - a);
     caseCounts.in_planning_only = caseCounts.in_planning;
+    // The dashboard donut (Case Status Overview) reads this; without it the chart is always empty.
+    const DOT_COLORS = ['primary', 'info', 'warning', 'success', 'secondary', 'danger'];
+    caseCounts.status_breakdown = Object.keys(statusTally).filter(Boolean).map((value, i) => ({ value, label: CASE_STATUS_MAP[value] || value, count: statusTally[value], color: DOT_COLORS[i % DOT_COLORS.length] }));
 
     const isAdmin = role === 'super-admin' || role === 'admin';
     const canSeeRevenue = isAdmin || role === 'accounts';
@@ -2299,7 +2384,7 @@ function extractCasesQueryParams(query = {}) {
         params.status = String(rawStatus).trim();
     }
 
-    const rawClient = query.client_id ?? query['filters[client_id]'] ?? query.filters?.client_id;
+    const rawClient = query.client_id ?? query['filters[client_id]'] ?? query['filters[client]'] ?? query.filters?.client_id;
     if (rawClient && !['all', 'null'].includes(String(rawClient))) {
         params.clientId = Number(rawClient);
     }
@@ -2309,15 +2394,15 @@ function extractCasesQueryParams(query = {}) {
         params.category = String(rawCategory).trim();
     }
 
-    const rawCatType = query.category_type ?? query['filters[category_type]'] ?? query['filters[case_category_type]'] ?? query.filters?.category_type ?? query.filters?.case_category_type;
+    const rawCatType = query.category_type ?? query['filters[category_type]'] ?? query['filters[case_category_type]'] ?? query['filters[categoryType]'] ?? query.filters?.category_type ?? query.filters?.case_category_type;
     if (rawCatType && !['all', 'null'].includes(String(rawCatType))) {
         params.categoryType = String(rawCatType).trim();
     }
 
-    const rawStart = query.period_start ?? query['filters[period_start]'] ?? query.filters?.period_start;
+    const rawStart = query.period_start ?? query['filters[period_start]'] ?? query['filters[create_date_start]'] ?? query.filters?.period_start;
     if (rawStart) params.periodStart = String(rawStart).trim();
 
-    const rawEnd = query.period_end ?? query['filters[period_end]'] ?? query.filters?.period_end;
+    const rawEnd = query.period_end ?? query['filters[period_end]'] ?? query['filters[create_date_end]'] ?? query.filters?.period_end;
     if (rawEnd) params.periodEnd = String(rawEnd).trim();
 
     const rawDoctor = query.doctor ?? query['filters[doctor]'] ?? query.filters?.doctor;
@@ -2418,7 +2503,7 @@ app.get('/api/cases', requireAuth, (req, res) => {
         where.push('status_value = ?');
         params.push(qParams.status);
     }
-    if (qParams.clientId && canUser(req.user, 'manage_users_roles')) {
+    if (qParams.clientId) { // tenant scope is already enforced by buildCaseScopeSql
         where.push('client_id = ?');
         params.push(qParams.clientId);
     }
@@ -2463,16 +2548,17 @@ app.get('/api/cases', requireAuth, (req, res) => {
     const from = total ? offset + 1 : 0;
     const to = Math.min(offset + rows.length, total);
     const role = getUserRole(req.user);
-    const membersSql = role === 'client'
+    const scopedMembers = ['client', 'sub-client', 'vendor'].includes(role);
+    const membersSql = scopedMembers
         ? "SELECT id, name, role_slug, profile_pic_url FROM users WHERE (client_id = ? OR role_slug IN ('admin','super-admin','planner')) AND status_value = 'active'"
         : "SELECT id, name, role_slug, profile_pic_url FROM users WHERE status_value = 'active'";
-    const discussionMembers = (role === 'client'
-        ? db.sqlite.prepare(membersSql).all(Number(req.user.client_id))
+    const discussionMembers = (scopedMembers
+        ? db.sqlite.prepare(membersSql).all(role === 'vendor' ? -1 : Number(req.user.client_id))
         : db.sqlite.prepare(membersSql).all()
     ).map(db.plain);
 
     res.json({
-        data: rows.map(db.mapCaseRow),
+        data: rows.map(r => hidePatientContact(req.user, db.mapCaseRow(r))),
         current_page: page,
         last_page: lastPage,
         per_page: perPage,
@@ -2540,18 +2626,19 @@ app.post('/api/cases/store-in-pipeline', requirePermission('create_cases', 'Forb
     }
 
     const patientName = sanitizeText(rawPatientName.trim());
-    const patientAge = body.patient_age !== undefined ? parseInt(body.patient_age, 10) : (body.patient?.age !== undefined ? parseInt(body.patient.age, 10) : null);
+    const rawAge = body.patient_age ?? body.patient?.age;
+    const patientAge = (rawAge === undefined || rawAge === null || rawAge === '') ? null : parseInt(rawAge, 10);
     if (patientAge !== null && (!Number.isFinite(patientAge) || patientAge < 1 || patientAge > 120)) {
         cleanupUploadedFiles(req);
         return res.status(400).json({ success: false, message: 'Patient age must be between 1 and 120.' });
     }
 
     const role = getUserRole(req.user);
-    if (role === 'client' && !req.user.client_id) {
+    if (['client', 'sub-client'].includes(role) && !req.user.client_id) {
         cleanupUploadedFiles(req);
         return res.status(403).json({ success: false, message: 'Forbidden: Account is not assigned to a clinic.' });
     }
-    const targetClientId = (role === 'client' || !body.client_id)
+    const targetClientId = (['client', 'sub-client'].includes(role) || !body.client_id)
         ? Number(req.user.client_id || 1)
         : parseInt(body.client_id, 10);
     const clientRow = db.sqlite.prepare('SELECT id, name, case_id_prefix, last_case_number FROM clients WHERE id = ?').get(targetClientId);
@@ -2595,14 +2682,14 @@ app.post('/api/cases/store-in-pipeline', requirePermission('create_cases', 'Forb
                 throw err;
             }
             const statusObj = { value: 'newly-created', label: 'Newly Created', color: 'primary' };
-            const clinicalObj = {
+            const clinicalObj = clinicalFromBody(body, {
                 jawArchType: sanitizeText(String(body.jaw_arch_type || 'Both Arch')),
                 jawArchCorrection: sanitizeText(String(body.jaw_arch_correction || 'Standard Alignment')),
                 jawToothFormat: sanitizeText(String(body.jaw_tooth_format || 'FDI Notation')),
                 needsIpr: sanitizeText(String(body.needs_ipr || 'No')),
                 needsAttachments: sanitizeText(String(body.needs_attachments || 'No')),
                 needsExtraction: sanitizeText(String(body.needs_extraction || 'No'))
-            };
+            });
 
             const ins = db.sqlite.prepare(`
                 INSERT INTO cases (case_id, patient_name, patient_age, patient_gender, patient_email, patient_phone, patient_dob, patient_national_id, patient_residency_type, patient_address, patient_medical_history, doctor_name, doctor_id, uploader_id, created_by, doctor_email, client_id, client_name, category, category_type, status_value, status_json, is_draft, version, is_archived, deadline, upper_aligners, lower_aligners, chief_complaint, malocclusion, clinical_json, shipment_batches_json, created_at, updated_at)
@@ -2622,11 +2709,11 @@ app.post('/api/cases/store-in-pipeline', requirePermission('create_cases', 'Forb
             const caseIdNum = Number(ins.lastInsertRowid);
             if (Array.isArray(req.files) && req.files.length > 0) {
                 const insAtt = db.sqlite.prepare(`
-                    INSERT INTO case_attachments (case_id, client_id, uploader_id, disk_filename, original_name, file_url, file_size, mime_type, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO case_attachments (case_id, client_id, uploader_id, disk_filename, original_name, file_url, file_size, mime_type, file_type, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 `);
                 for (const f of req.files) {
-                    insAtt.run(caseIdNum, clientRow.id, req.user.id, f.filename, sanitizeFileName(f.originalname), `/uploads/${f.filename}`, `${(f.size / 1024 / 1024).toFixed(2)} MB`, f.mimetype, nowStr);
+                    insAtt.run(caseIdNum, clientRow.id, req.user.id, f.filename, sanitizeFileName(f.originalname), `/uploads/${f.filename}`, `${(f.size / 1024 / 1024).toFixed(2)} MB`, f.mimetype, WIZARD_FILE_TYPES[String(f.fieldname).replace(/\[.*$/, '')] || null, nowStr);
                 }
             }
             return db.mapCaseRow(db.sqlite.prepare('SELECT * FROM cases WHERE id = ?').get(caseIdNum));
@@ -2647,10 +2734,14 @@ app.get('/api/cases/:id', ...requireCaseAccess('view_all_cases'), (req, res) => 
         ...p,
         simulation_link: p.simulation_link && p.simulation_link.startsWith('/') ? `${baseUrl}${p.simulation_link}` : p.simulation_link
     }));
-    const attachments = db.sqlite.prepare('SELECT * FROM case_attachments WHERE case_id = ? ORDER BY id ASC').all(c.id).map(db.mapAttachmentRow);
+    const attachments = {};
+    for (const a of db.sqlite.prepare('SELECT * FROM case_attachments WHERE case_id = ? ORDER BY id ASC').all(c.id).map(db.mapAttachmentRow)) {
+        (attachments[(a.file_type || 'other').replace(/-/g, '_')] ||= []).push(a);
+    }
     const stepFiles = db.sqlite.prepare('SELECT * FROM step_files WHERE case_id = ? ORDER BY id ASC').all(c.id).map(db.mapStepFileRow);
     const clientRow = db.sqlite.prepare('SELECT * FROM clients WHERE id = ?').get(c.client_id);
     const mappedClient = clientRow ? db.mapClientRow(clientRow) : { id: c.client_id, name: c.client_name };
+    if (getUserRole(req.user) === 'vendor') for (const k of ['balance', 'currency', 'email', 'phone']) delete mappedClient[k]; // a lab has no business with the clinic's account
     const filterOpts = getCasesFilterOptionsPayload(req.user);
 
     const planForCounts = plans.find(p => p.status?.value === 'approved') || plans[plans.length - 1] || null;
@@ -2740,6 +2831,41 @@ app.get('/api/cases/:id', ...requireCaseAccess('view_all_cases'), (req, res) => 
     });
 });
 
+// Clinical form fields as the case view reads them back. Only keys present in the request are touched.
+function clinicalFromBody(body, base = {}) {
+    const out = { ...base };
+    for (const [field, key] of [['jaw_arch_type', 'jawArchType'], ['jaw_arch_correction', 'jawArchCorrection'], ['jaw_tooth_format', 'jawToothFormat'],
+        ['needs_ipr', 'needsIpr'], ['needs_attachments', 'needsAttachments'], ['needs_extraction', 'needsExtraction'], ['parent_case_id', 'parentCaseId']]) {
+        if (typeof body[field] === 'string' && body[field].trim()) out[key] = sanitizeText(body[field].trim());
+    }
+    if (typeof body.treatment_plan === 'string') out.treatmentPlan = sanitizeRichHtml(body.treatment_plan); // shown with innerHTML
+    if (typeof body.planning_delivery_time === 'string' && body.planning_delivery_time.trim()) {
+        out.planningDuration = { ...(base.planningDuration || {}), deliveryTime: sanitizeText(body.planning_delivery_time.trim()) };
+    }
+    return out;
+}
+
+function notifyUsers(userIds, category, title, message, destination) {
+    const ins = db.sqlite.prepare('INSERT INTO notifications (user_id, category, title, message, action_destination, is_read, created_at) VALUES (?, ?, ?, ?, ?, 0, ?)');
+    for (const id of new Set(userIds.map(Number).filter(Boolean))) ins.run(id, category, title, message, destination, new Date().toISOString());
+}
+
+// Tell the other side of a case that something happened: the clinic's people on the case and the assigned planner
+// (all planners and coordinators while none is assigned). Never the person who did it; staffOnly keeps the clinic out.
+function notifyCase(req, caseId, category, title, { staffOnly = false } = {}) {
+    try {
+        const c = db.sqlite.prepare('SELECT id, case_id, patient_name, doctor_id, created_by, uploader_id, clinical_json FROM cases WHERE id = ?').get(Number(caseId));
+        if (!c) return;
+        const plannerId = Number(db.parseJson(c.clinical_json, {}).planner_id || 0);
+        const staff = plannerId ? [plannerId]
+            : db.sqlite.prepare("SELECT id FROM users WHERE role_slug IN ('planner', 'case-coordinator') AND status_value = 'active'").all().map(u => u.id);
+        const clinic = staffOnly ? [] : db.sqlite.prepare("SELECT id FROM users WHERE id IN (?, ?, ?) AND role_slug IN ('client', 'sub-client')").all(c.doctor_id, c.created_by, c.uploader_id).map(u => u.id);
+        notifyUsers([...staff, ...clinic].filter(id => Number(id) !== Number(req.user.id)), category, title, `Case ${c.case_id} · ${c.patient_name}`, `/cases/${c.id}/view`);
+    } catch (e) {
+        console.error('Notification failed:', e?.message || e); // never fail the action because of a notification
+    }
+}
+
 async function handleUpdateCase(req, res) {
     if (!(await validateRequestFiles(req, res))) return;
     const found = req.caseRow;
@@ -2753,8 +2879,14 @@ async function handleUpdateCase(req, res) {
         });
     }
 
-    const nextCaseId = body.case_id ? sanitizeText(String(body.case_id).trim()) : found.case_id;
-    if (body.case_id && nextCaseId !== found.case_id && hasIllegalReservedPrefix(nextCaseId, found.category, found.category_type)) {
+    // Same rule as PATCH /change-case-id: only admins and planners may rename a case.
+    const mayRename = ['super-admin', 'admin', 'planner'].includes(getUserRole(req.user));
+    const nextCaseId = (body.case_id && mayRename) ? sanitizeText(String(body.case_id).trim()) : found.case_id;
+    if (nextCaseId !== found.case_id && db.sqlite.prepare('SELECT 1 FROM cases WHERE case_id = ? AND id != ?').get(nextCaseId, found.id)) {
+        cleanupUploadedFiles(req);
+        return res.status(409).json({ success: false, message: 'This Case ID is already in use.' });
+    }
+    if (body.case_id && nextCaseId !== found.case_id && hasIllegalReservedPrefix(nextCaseId, found.category, found.caseCategoryType)) {
         cleanupUploadedFiles(req);
         return res.status(422).json({ success: false, message: 'The prefixes REF and RET are reserved for Refinements and Retainers.' });
     }
@@ -2764,12 +2896,16 @@ async function handleUpdateCase(req, res) {
     const nextUpper = body.upper_aligners !== undefined ? (parseInt(body.upper_aligners, 10) || 0) : found.upper_aligners;
     const nextLower = body.lower_aligners !== undefined ? (parseInt(body.lower_aligners, 10) || 0) : found.lower_aligners;
     const nowStr = formatClinicDateTime();
+    const raw = db.sqlite.prepare('SELECT clinical_json, category, category_type FROM cases WHERE id = ?').get(found.id);
+    const nextClinical = JSON.stringify(clinicalFromBody(body, db.parseJson(raw.clinical_json, {})));
+    const nextCategory = typeof body.case_category === 'string' && body.case_category.trim() ? sanitizeText(body.case_category.trim()) : raw.category;
+    const nextCategoryType = typeof body.case_category_type === 'string' && body.case_category_type.trim() ? sanitizeText(body.case_category_type.trim()) : raw.category_type;
 
     const upd = db.sqlite.prepare(`
         UPDATE cases
-        SET case_id = ?, doctor_name = ?, chief_complaint = ?, malocclusion = ?, upper_aligners = ?, lower_aligners = ?, version = version + 1, updated_at = ?
+        SET case_id = ?, doctor_name = ?, chief_complaint = ?, malocclusion = ?, upper_aligners = ?, lower_aligners = ?, clinical_json = ?, category = ?, category_type = ?, version = version + 1, updated_at = ?
         WHERE id = ? AND version = ?
-    `).run(nextCaseId, nextDoctor, nextComplaint, nextMalocclusion, nextUpper, nextLower, nowStr, found.id, found.version);
+    `).run(nextCaseId, nextDoctor, nextComplaint, nextMalocclusion, nextUpper, nextLower, nextClinical, nextCategory, nextCategoryType, nowStr, found.id, found.version);
 
     if (!upd.changes) {
         cleanupUploadedFiles(req);
@@ -2876,7 +3012,7 @@ app.patch('/api/cases/:id/change-case-id', requireAuth, loadCaseParam('id'), (re
     const rawCaseId = scalarStr(req.body?.case_id, 64, '');
     if (rawCaseId === null || !rawCaseId.trim()) return res.status(400).json({ success: false, message: 'Valid case_id (<=64 chars) is required.' });
     const newId = sanitizeText(rawCaseId.trim());
-    if (hasIllegalReservedPrefix(newId, req.caseRow.category, req.caseRow.category_type)) {
+    if (hasIllegalReservedPrefix(newId, req.caseRow.category, req.caseRow.caseCategoryType)) {
         return res.status(422).json({ success: false, message: 'The prefixes REF and RET are reserved for Refinements and Retainers.' });
     }
     try {
@@ -2924,14 +3060,14 @@ const VENDOR_ALLOWED_STATUSES = new Set([
 
 app.patch('/api/cases/:id/status', requireAuth, loadCaseParam('id'), (req, res) => {
     const role = getUserRole(req.user);
-    if (!['super-admin', 'admin', 'planner', 'vendor'].includes(role) || !canAccessCase(req.user, req.caseRow, 'update_production_status')) {
+    if (!['super-admin', 'admin', 'planner', 'case-coordinator', 'vendor'].includes(role) || !canAccessCase(req.user, req.caseRow, 'update_production_status')) {
         return res.status(403).json({ success: false, message: 'Forbidden: You cannot override case workflow status.' });
     }
     const val = sanitizeText(String(req.body?.status || '').trim().toLowerCase());
     if (!val || !ALLOWED_CASE_STATUSES.has(val)) {
         return res.status(400).json({ success: false, message: 'Valid case status value is required.' });
     }
-    if (role === 'planner' && ['plan-approved', 'treatment-plan-approved'].includes(val)) {
+    if (['planner', 'case-coordinator'].includes(role) && ['plan-approved', 'treatment-plan-approved'].includes(val)) {
         return res.status(403).json({ success: false, message: 'Forbidden: Only clinic doctors or administrators can approve treatment plans.' });
     }
     if (role === 'vendor' && !VENDOR_ALLOWED_STATUSES.has(val)) {
@@ -2943,7 +3079,7 @@ app.patch('/api/cases/:id/status', requireAuth, loadCaseParam('id'), (req, res) 
         const order = Object.keys(CASE_STATUS_MAP);
         const approvalIdx = order.indexOf('plan-approved');
         const manufacturingIdx = order.indexOf('plan-step-files-needed');
-        const curIdx = order.indexOf(req.caseRow.status_value);
+        const curIdx = order.indexOf(req.caseRow.status?.value);
         const tgtIdx = order.indexOf(val);
         const isCancel = val === 'cancelled' || val === 'case-canceled';
         if (!isCancel && manufacturingIdx >= 0 && tgtIdx >= manufacturingIdx && curIdx < approvalIdx) {
@@ -2959,13 +3095,27 @@ app.patch('/api/cases/:id/status', requireAuth, loadCaseParam('id'), (req, res) 
     db.sqlite.prepare('UPDATE cases SET status_value = ?, status_json = ?, updated_at = ? WHERE id = ?').run(val, JSON.stringify(statusObj), nowStr, req.caseRow.id);
     const commentText = typeof req.body?.comment === 'string' ? req.body.comment.trim() : '';
     if (commentText) {
-        const isInternal = (req.body?.is_internal === true || req.body?.is_internal === 'true' || req.body?.visibility === 'internal') && !['client', 'sub-client'].includes(role) ? 1 : 0;
+        // The status dialog's "Internal Team Only" toggle arrives as is_client_specific: "No".
+        const isInternal = (req.body?.is_internal === true || req.body?.is_internal === 'true' || req.body?.visibility === 'internal' || req.body?.is_client_specific === 'No') && !['client', 'sub-client'].includes(role) ? 1 : 0;
         const cleanComment = sanitizeRichHtml(commentText);
         db.sqlite.prepare(`
             INSERT INTO case_comments (case_id, user_id, user_name, user_role, user_pic, content, attachments_json, is_internal, created_at)
             VALUES (?, ?, ?, ?, ?, ?, '[]', ?, ?)
         `).run(req.caseRow.id, req.user.id, req.user.name, req.user.role_slug, req.user.profile_pic_url || '/assets/velourcare-square.png', cleanComment, isInternal, nowStr);
     }
+    // "Package Shipped" sends the courier's tracking ID: keep it on the case and on the batch being shipped.
+    const trackingId = typeof req.body?.package_tracking_id === 'string' ? sanitizeText(req.body.package_tracking_id.trim()).slice(0, 60) : '';
+    if (trackingId) {
+        const rawUrl = typeof req.body?.package_tracking_url === 'string' ? req.body.package_tracking_url.trim() : '';
+        const trackingUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl.slice(0, 255) : null;
+        const cur = db.sqlite.prepare('SELECT clinical_json, shipment_batches_json FROM cases WHERE id = ?').get(req.caseRow.id);
+        const clinical = { ...db.parseJson(cur.clinical_json, {}), package_tracking_id: trackingId, package_tracking_url: trackingUrl };
+        const batches = db.parseJson(cur.shipment_batches_json, []);
+        const batch = Array.isArray(batches) ? batches[batches.length - 1] : null;
+        if (batch) Object.assign(batch, { package_tracking_id: trackingId, package_tracking_url: trackingUrl, tracking_number: trackingId, tracking_url: trackingUrl, status: statusObj });
+        db.sqlite.prepare('UPDATE cases SET clinical_json = ?, shipment_batches_json = ? WHERE id = ?').run(JSON.stringify(clinical), JSON.stringify(Array.isArray(batches) ? batches : []), req.caseRow.id);
+    }
+    notifyCase(req, req.caseRow.id, 'case_lifecycle', `Status changed to ${CASE_STATUS_MAP[val] || val}`);
     db.insertAuditLog({ user: req.user, action: 'CASE_STATUS_CHANGED', resourceType: 'case', resourceId: req.caseRow.id, details: `Changed status to ${val}`, ip: req.ip });
     res.json({ success: true, message: 'Case status updated successfully' });
 });
@@ -2973,19 +3123,62 @@ app.patch('/api/cases/:id/status', requireAuth, loadCaseParam('id'), (req, res) 
 function updateDraftHandler(req, res) {
     const found = req.caseRow;
     const body = req.body || {};
-    const submitFinal = body.submit === true || body.is_draft === false || body.is_draft === '0' || body.is_draft === 'false';
-    const nextDraft = submitFinal ? 0 : 1;
+    const draftFlag = String(body.is_draft_case ?? body.is_draft ?? '').trim().toLowerCase();
+    const submitFinal = body.submit === true || ['no', 'false', '0'].includes(draftFlag);
+    const nextDraft = submitFinal ? 0 : (found.isDraftCase ? 1 : 0);
     const patientName = typeof body.patient_name === 'string' && body.patient_name.trim() ? sanitizeText(body.patient_name.trim()) : found.patient_name;
     const complaint = typeof body.chief_complaint === 'string' ? sanitizeText(body.chief_complaint) : found.chief_complaint;
     const mal = typeof body.malocclusion === 'string' ? sanitizeText(body.malocclusion) : found.malocclusion;
-    db.sqlite.prepare('UPDATE cases SET patient_name = ?, chief_complaint = ?, malocclusion = ?, is_draft = ?, updated_at = ? WHERE id = ?')
-        .run(patientName, complaint, mal, nextDraft, formatClinicDateTime(), found.id);
+    const raw = db.sqlite.prepare('SELECT clinical_json FROM cases WHERE id = ?').get(found.id);
+    db.sqlite.prepare('UPDATE cases SET patient_name = ?, chief_complaint = ?, malocclusion = ?, is_draft = ?, clinical_json = ?, updated_at = ? WHERE id = ?')
+        .run(patientName, complaint, mal, nextDraft, JSON.stringify(clinicalFromBody(body, db.parseJson(raw.clinical_json, {}))), formatClinicDateTime(), found.id);
+    for (const [field, col] of [['patient_gender', 'patient_gender'], ['patient_email', 'patient_email'], ['patient_phone', 'patient_phone'], ['patient_date_of_birth', 'patient_dob'],
+        ['patient_national_id', 'patient_national_id'], ['patient_residency_type', 'patient_residency_type'], ['patient_address', 'patient_address'],
+        ['patient_medical_history', 'patient_medical_history'], ['case_doctor', 'doctor_name']]) {
+        if (typeof body[field] === 'string') db.sqlite.prepare(`UPDATE cases SET ${col} = ? WHERE id = ?`).run(sanitizeText(body[field]), found.id);
+    }
     const updated = db.mapCaseRow(db.sqlite.prepare('SELECT * FROM cases WHERE id = ?').get(found.id));
     res.json({ success: true, message: submitFinal ? 'Case submitted successfully' : 'Draft updated successfully', data: updated });
 }
 
 app.post('/api/cases/:id/update-draft-pipeline', ...requireCaseAccess('create_edit_case'), updateDraftHandler);
 app.post('/api/cases/:id/update-draft', ...requireCaseAccess('create_edit_case'), updateDraftHandler);
+
+const WIZARD_FILE_TYPES = {
+    chief_complaint_image_file: 'chief-complaint-images', chief_complaint_pdf_file: 'chief-complaint-pdfs', chief_complaint_zip_file: 'chief-complaint-zips',
+    treatment_plan_image_file: 'treatment-plan-images', treatment_plan_pdf_file: 'treatment-plan-pdfs', treatment_plan_zip_file: 'treatment-plan-zips',
+    upper_jaw_stl_file: 'stl-upper-jaw', lower_jaw_stl_file: 'stl-lower-jaw', bite_scan_stl_file_1: 'stl-byte-scan-1', bite_scan_stl_file_2: 'stl-byte-scan-2',
+    patient_case_images: 'case-images', patient_xray_images: 'case-xrays'
+};
+// The case view shows files by slot (file_type). These slots hold one file: a new upload replaces the old one.
+const SINGLE_SLOT_FILE_TYPES = ['stl-upper-jaw', 'stl-lower-jaw', 'stl-byte-scan-1', 'stl-byte-scan-2', 'chief-complaint-images', 'chief-complaint-pdfs', 'chief-complaint-zips', 'treatment-plan-images', 'treatment-plan-pdfs', 'treatment-plan-zips'];
+const cleanFileType = v => (typeof v === 'string' && /^[a-z0-9-]{1,40}$/.test(v) ? v : null);
+
+function removeCaseAttachment(att) {
+    db.sqlite.prepare('DELETE FROM case_attachments WHERE id = ?').run(att.id);
+    if (isCloudflare) {
+        const safeAttName = path.basename(att.disk_filename);
+        if (r2Bucket) waitUntil(r2Bucket.delete(`uploads/${safeAttName}`));
+        if (typeof db.deleteFileBlob === 'function') db.deleteFileBlob(safeAttName);
+    }
+    const diskPath = path.join(uploadDir, path.basename(att.disk_filename));
+    if (fs.existsSync(diskPath)) {
+        try { fs.unlinkSync(diskPath); } catch (e) {}
+    }
+}
+
+function saveCaseAttachment(req, diskFilename, safeOrig, sizeBytes, mime, rawType) {
+    const fileType = cleanFileType(rawType);
+    if (SINGLE_SLOT_FILE_TYPES.includes(fileType)) {
+        db.sqlite.prepare('SELECT * FROM case_attachments WHERE case_id = ? AND file_type = ?').all(req.caseRow.id, fileType).forEach(removeCaseAttachment);
+    }
+    const info = db.sqlite.prepare(`
+        INSERT INTO case_attachments (case_id, client_id, uploader_id, disk_filename, original_name, file_url, file_size, mime_type, file_type, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(req.caseRow.id, req.caseRow.client_id, req.user.id, diskFilename, safeOrig, `/uploads/${diskFilename}`, `${(sizeBytes / 1024 / 1024).toFixed(2)} MB`, mime, fileType, formatClinicDateTime());
+    db.insertAuditLog({ user: req.user, action: 'UPLOAD_ATTACHMENT', resourceType: 'case', resourceId: req.caseRow.id, details: `Uploaded attachment ${safeOrig}`, ip: req.ip });
+    return db.mapAttachmentRow(db.sqlite.prepare('SELECT * FROM case_attachments WHERE id = ?').get(Number(info.lastInsertRowid)));
+}
 
 app.post('/api/_internal/authorize-attachment/:id', (req, res, next) => {
     if (!isCloudflare || req.headers['x-vc-internal-edge'] !== '1') {
@@ -3003,28 +3196,16 @@ app.post('/api/_internal/commit-attachments/:id', (req, res, next) => {
     next();
 }, ...requireCaseAccess('upload_scans_photos'), (req, res) => {
     const files = Array.isArray(req.body?.files) ? req.body.files : [];
-    if (files.length === 0) {
-        return res.status(400).json({ success: false, message: 'Attachment file is required.' });
-    }
-    const nowStr = formatClinicDateTime();
-    const ins = db.sqlite.prepare(`
-        INSERT INTO case_attachments (case_id, client_id, uploader_id, disk_filename, original_name, file_url, file_size, mime_type, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
     const created = [];
     for (const f of files) {
         const diskFilename = path.basename(String(f.diskFilename || ''));
         if (!diskFilename) continue;
-        const safeOrig = sanitizeFileName(f.safeOrig || diskFilename);
         const sizeNum = Math.max(0, Number(f.size) || 0);
         const mime = String(f.mimeType || 'application/octet-stream').slice(0, 120);
-        const sizeLabel = `${(sizeNum / 1024 / 1024).toFixed(2)} MB`;
         if (typeof db.recordStoredFileMeta === 'function') {
             db.recordStoredFileMeta(diskFilename, mime, sizeNum);
         }
-        const info = ins.run(req.caseRow.id, req.caseRow.client_id, req.user.id, diskFilename, safeOrig, `/uploads/${diskFilename}`, sizeLabel, mime, nowStr);
-        created.push(db.mapAttachmentRow(db.sqlite.prepare('SELECT * FROM case_attachments WHERE id = ?').get(Number(info.lastInsertRowid))));
-        db.insertAuditLog({ user: req.user, action: 'UPLOAD_ATTACHMENT', resourceType: 'case', resourceId: req.caseRow.id, details: `Uploaded attachment ${safeOrig}`, ip: req.ip });
+        created.push(saveCaseAttachment(req, diskFilename, sanitizeFileName(f.safeOrig || diskFilename), sizeNum, mime, req.body?.file_type));
     }
     if (created.length === 0) {
         return res.status(400).json({ success: false, message: 'Attachment file is required.' });
@@ -3038,19 +3219,7 @@ app.post('/api/cases/:id/attachments', ...requireCaseAccess('upload_scans_photos
         return res.status(400).json({ success: false, message: 'Attachment file is required.' });
     }
     if (!(await validateRequestFiles(req, res))) return;
-    const nowStr = formatClinicDateTime();
-    const ins = db.sqlite.prepare(`
-        INSERT INTO case_attachments (case_id, client_id, uploader_id, disk_filename, original_name, file_url, file_size, mime_type, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    const created = [];
-    for (const f of files) {
-        const safeOrig = sanitizeFileName(f.originalname);
-        const sizeLabel = `${(f.size / 1024 / 1024).toFixed(2)} MB`;
-        const info = ins.run(req.caseRow.id, req.caseRow.client_id, req.user.id, f.filename, safeOrig, `/uploads/${f.filename}`, sizeLabel, f.mimetype, nowStr);
-        created.push(db.mapAttachmentRow(db.sqlite.prepare('SELECT * FROM case_attachments WHERE id = ?').get(Number(info.lastInsertRowid))));
-        db.insertAuditLog({ user: req.user, action: 'UPLOAD_ATTACHMENT', resourceType: 'case', resourceId: req.caseRow.id, details: `Uploaded attachment ${safeOrig}`, ip: req.ip });
-    }
+    const created = files.map(f => saveCaseAttachment(req, f.filename, sanitizeFileName(f.originalname), f.size, f.mimetype, req.body?.file_type));
     res.json({ success: true, message: 'File uploaded successfully', data: created.length === 1 ? created[0] : created });
 });
 
@@ -3061,16 +3230,7 @@ app.delete('/api/cases/:id/attachments/:attachmentId', ...requireCaseAccess('cre
     if (!canUser(req.user, 'delete_anything') && Number(att.uploader_id) !== Number(req.user.id)) {
         return res.status(403).json({ success: false, message: 'Forbidden: Only administrators or original uploader can delete attachments.' });
     }
-    db.sqlite.prepare('DELETE FROM case_attachments WHERE id = ?').run(attId);
-    if (isCloudflare) {
-        const safeAttName = path.basename(att.disk_filename);
-        if (r2Bucket) waitUntil(r2Bucket.delete(`uploads/${safeAttName}`));
-        if (typeof db.deleteFileBlob === 'function') db.deleteFileBlob(safeAttName);
-    }
-    const diskPath = path.join(uploadDir, path.basename(att.disk_filename));
-    if (fs.existsSync(diskPath)) {
-        try { fs.unlinkSync(diskPath); } catch (e) {}
-    }
+    removeCaseAttachment(att);
     db.insertAuditLog({ user: req.user, action: 'DELETE_ATTACHMENT', resourceType: 'case', resourceId: req.caseRow.id, details: `Deleted attachment ${att.original_name}`, ip: req.ip });
     res.json({ success: true, message: 'Attachment deleted' });
 });
@@ -3182,7 +3342,7 @@ app.patch('/api/cases/:caseId/step-files/:fileId/status', ...requireCaseAccess('
     if (!nextStatus) return res.status(400).json({ success: false, message: 'Invalid step file status value.' });
     const nowStr = formatClinicDateTime();
     db.sqlite.prepare('UPDATE step_files SET status_json = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(nextStatus), nowStr, fileId);
-    if (nextStatus.value === 'approved' && req.caseRow.status_value === 'plan-step-files-ready') {
+    if (nextStatus.value === 'approved' && req.caseRow.status?.value === 'plan-step-files-ready') {
         db.sqlite.prepare('UPDATE cases SET status_value = ?, status_json = ?, updated_at = ? WHERE id = ?')
             .run('start-manufacturing', JSON.stringify({ value: 'start-manufacturing', label: 'Ready For Manufacturing', color: 'primary' }), nowStr, req.caseRow.id);
     } else if (nextStatus.value === 'revision-requested') {
@@ -3218,12 +3378,12 @@ app.delete('/api/cases/:caseId/step-files/:fileId', ...requireCaseAccess('create
 
 app.post('/api/cases/:id/shipment-batches/start-next', requireAuth, loadCaseParam('id'), (req, res) => {
     const role = getUserRole(req.user);
-    if (!['super-admin', 'admin', 'planner', 'vendor'].includes(role) || !canAccessCase(req.user, req.caseRow, 'update_production_status')) {
+    if (!['super-admin', 'admin', 'planner', 'case-coordinator', 'vendor'].includes(role) || !canAccessCase(req.user, req.caseRow, 'update_production_status')) {
         return res.status(403).json({ success: false, message: 'Forbidden: Only production/admin staff can dispatch manufacturing batches.' });
     }
     const batches = Array.isArray(req.caseRow.shipment_batches) ? [...req.caseRow.shipment_batches] : [];
     const batchNumber = batches.length + 1;
-    const trackingNumber = sanitizeText(String(req.body?.tracking_number || `DHL-MED-${Date.now().toString().slice(-8)}`));
+    const trackingNumber = req.body?.tracking_number ? sanitizeText(String(req.body.tracking_number)) : null; // set for real when the package ships
     const courier = sanitizeText(String(req.body?.courier || 'DHL Express Medical'));
     const newBatch = {
         batch_id: batchNumber,
@@ -3235,7 +3395,7 @@ app.post('/api/cases/:id/shipment-batches/start-next', requireAuth, loadCasePara
         lower_end: batchNumber * 6,
         courier,
         tracking_number: trackingNumber,
-        tracking_url: `https://www.dhl.com/en/express/tracking.html?AWB=${encodeURIComponent(trackingNumber)}`,
+        tracking_url: trackingNumber ? `https://www.dhl.com/en/express/tracking.html?AWB=${encodeURIComponent(trackingNumber)}` : null,
         status: { value: 'in-manufacturing', label: 'In Manufacturing', color: 'primary' },
         dispatched_at: formatClinicDateTime()
     };
@@ -3250,8 +3410,8 @@ app.post('/api/cases/:id/shipment-batches/start-next', requireAuth, loadCasePara
         .run(JSON.stringify(batches), JSON.stringify(clinical), 'in-manufacturing', JSON.stringify(statusObj), formatClinicDateTime(), req.caseRow.id);
 
     const updated = db.mapCaseRow(db.sqlite.prepare('SELECT * FROM cases WHERE id = ?').get(req.caseRow.id));
-    db.insertAuditLog({ user: req.user, action: 'DISPATCH_BATCH', resourceType: 'case', resourceId: req.caseRow.id, details: `Dispatched batch ${batchNumber} (${trackingNumber})`, ip: req.ip });
-    res.json({ success: true, message: 'Next aligner batch dispatched to manufacturing with DHL tracking.', batch: newBatch, case: updated });
+    db.insertAuditLog({ user: req.user, action: 'DISPATCH_BATCH', resourceType: 'case', resourceId: req.caseRow.id, details: `Started batch ${batchNumber}`, ip: req.ip });
+    res.json({ success: true, message: 'Next aligner batch sent to manufacturing.', batch: newBatch, case: updated });
 });
 
 app.post('/api/cases/:id/shipment-batches/notify-next', ...requireCaseAccess('view_all_cases'), (req, res) => {
@@ -3263,7 +3423,9 @@ app.get('/api/cases/:id/comments', ...requireCaseAccess('view_all_cases'), (req,
     const role = getUserRole(req.user);
     const isClientRole = ['client', 'sub-client'].includes(role);
     const isMfgStage = ['start-manufacturing', 'in-manufacturing', 'ready-to-ship', 'package-in-transit', 'package-delivered'].includes(req.caseRow.status?.value || req.caseRow.status_value);
-    const internalClause = isClientRole ? ' AND COALESCE(is_internal, 0) = 0' : '';
+    // Internal notes are for VelourCare staff: clinics never see them, and a lab sees only the ones it wrote itself.
+    const internalClause = isClientRole ? ' AND COALESCE(is_internal, 0) = 0'
+        : role === 'vendor' ? ` AND (COALESCE(is_internal, 0) = 0 OR user_id = ${Number(req.user.id)})` : '';
     const { page, perPage, offset } = paginateParams(req.query, { defaultPerPage: 15, maxPerPage: 100 });
     const total = db.sqlite.prepare(`SELECT COUNT(*) AS cnt FROM case_comments WHERE case_id = ?${internalClause}`).get(req.caseRow.id).cnt;
     const rows = db.sqlite.prepare(`SELECT * FROM case_comments WHERE case_id = ?${internalClause} ORDER BY id ASC LIMIT ? OFFSET ?`).all(req.caseRow.id, perPage, offset);
@@ -3357,8 +3519,22 @@ app.post('/api/cases/:id/comments', ...requireCaseAccess('view_all_cases'), uplo
         attachments: atts,
         created_at: nowStr
     };
+    notifyCase(req, req.caseRow.id, 'case_discussion', `New comment from ${req.user.name}`, { staffOnly: Boolean(isInternal) });
     db.insertAuditLog({ user: req.user, action: 'COMMENT_ADDED', resourceType: 'case', resourceId: req.caseRow.id, details: `Added comment on case ${req.caseRow.case_id}`, ip: req.ip });
     res.status(201).json({ data: comment, message: 'Comment added successfully' });
+});
+
+// Registered before :commentId so "presence" is not parsed as a comment id.
+app.get('/api/cases/:id/comments/presence', ...requireCaseAccess('view_all_cases'), (req, res) => {
+    res.json({ users: [{ id: req.user.id, name: req.user.name }] });
+});
+
+app.post('/api/cases/:id/comments/presence', ...requireCaseAccess('view_all_cases'), (req, res) => {
+    res.json({ success: true, message: 'Joined presence' });
+});
+
+app.post('/api/cases/:id/comments/presence/leave', ...requireCaseAccess('view_all_cases'), (req, res) => {
+    res.json({ success: true, message: 'Left presence' });
 });
 
 app.post('/api/cases/:id/comments/:commentId', ...requireCaseAccess('view_all_cases'), upload.any(), async (req, res) => {
@@ -3395,24 +3571,13 @@ app.post('/api/cases/:id/poke', ...requireCaseAccess('view_all_cases'), (req, re
     res.json({ success: true, message: 'Reminder sent successfully' });
 });
 
-app.get('/api/cases/:id/comments/presence', ...requireCaseAccess('view_all_cases'), (req, res) => {
-    res.json({ users: [{ id: req.user.id, name: req.user.name }] });
-});
-
-app.post('/api/cases/:id/comments/presence', ...requireCaseAccess('view_all_cases'), (req, res) => {
-    res.json({ success: true, message: 'Joined presence' });
-});
-
-app.post('/api/cases/:id/comments/presence/leave', ...requireCaseAccess('view_all_cases'), (req, res) => {
-    res.json({ success: true, message: 'Left presence' });
-});
-
 app.post('/api/notifications/send-test-email', requireAuth, async (req, res) => {
     const recipientEmail = (
-        (typeof req.body?.email === 'string' && req.body.email.trim()) ||
-        (req.user?.email && !String(req.user.email).startsWith(NO_EMAIL_PREFIX) ? req.user.email : '') ||
-        'nomair.dt@gmail.com'
+        // Only admins may pick the recipient; everyone else can only mail themselves (no open relay).
+        (canUser(req.user, 'manage_users_roles') && typeof req.body?.email === 'string' && req.body.email.trim()) ||
+        (req.user?.email && !String(req.user.email).startsWith(NO_EMAIL_PREFIX) ? req.user.email : '')
     ).trim().toLowerCase();
+    if (!recipientEmail) return res.status(422).json({ success: false, message: 'Your account has no email address to send a test to.' });
     try {
         await sendTransactionalEmail({
             to: recipientEmail,
@@ -3525,7 +3690,9 @@ app.post('/api/chat', requireAuth, (req, res) => {
         }
     }
     const nowStr = formatClinicDateTime();
+    if (receiverId === Number(req.user.id)) return res.status(422).json({ success: false, message: 'You cannot message yourself.' });
     const ins = db.sqlite.prepare('INSERT INTO chat_messages (sender_id, receiver_id, message, is_read, created_at) VALUES (?, ?, ?, 0, ?)').run(req.user.id, receiverId, message, nowStr);
+    notifyUsers([receiverId], 'chat', `New message from ${req.user.name}`, String(message).replace(/<[^>]*>/g, '').slice(0, 120), '/messages');
     res.json({
         success: true,
         data: { id: Number(ins.lastInsertRowid), sender_id: req.user.id, receiver_id: receiverId, message, created_at: nowStr, is_read: false }
@@ -3538,14 +3705,29 @@ app.post('/api/chat/:id/mark-as-read', requireAuth, (req, res) => {
     res.json({ success: true, message: 'Marked as read' });
 });
 
+// The bell reads category, read_at and action_destination; tabs group categories as the frontend does.
+const NOTIFICATION_TABS = { case_lifecycle: ['case_lifecycle', 'case_discussion'], messages: ['chat'], alerts: ['administrative_alert', 'alerts'] };
 app.get('/api/notifications', requireAuth, (req, res) => {
-    const rows = db.sqlite.prepare('SELECT * FROM notifications WHERE user_id = ? ORDER BY id DESC LIMIT 50').all(req.user.id).map(db.plain);
-    res.json({ data: rows });
+    const { page, perPage, offset } = paginateParams({ page: req.query.page, per_page: req.query.perPage || req.query.per_page || 15 });
+    const cats = NOTIFICATION_TABS[String(req.query.tab || '')];
+    const where = `user_id = ?${cats ? ` AND category IN (${cats.map(() => '?').join(', ')})` : ''}`;
+    const params = [req.user.id, ...(cats || [])];
+    const total = db.sqlite.prepare(`SELECT COUNT(*) AS cnt FROM notifications WHERE ${where}`).get(...params).cnt;
+    const data = db.sqlite.prepare(`SELECT * FROM notifications WHERE ${where} ORDER BY id DESC LIMIT ? OFFSET ?`).all(...params, perPage, offset).map(r => ({
+        id: r.id, category: r.category === 'alerts' ? 'administrative_alert' : r.category, title: r.title, message: r.message,
+        created_at: r.created_at, read_at: r.is_read ? r.created_at : null,
+        action_type: r.action_destination ? 'route_redirect' : null, action_destination: r.action_destination || null
+    }));
+    res.json({ data, meta: { current_page: page, last_page: Math.max(1, Math.ceil(total / perPage)), per_page: perPage, total } });
 });
 
 app.get('/api/notifications/unread-counts', requireAuth, (req, res) => {
-    const total = db.sqlite.prepare('SELECT COUNT(*) AS cnt FROM notifications WHERE user_id = ? AND is_read = 0').get(req.user.id).cnt;
-    res.json({ total, by_category: { case_lifecycle: 0, messages: 0, alerts: total }, by_tab: { all: total } });
+    const by = { chat: 0, case_lifecycle: 0, case_discussion: 0, administrative_alert: 0 };
+    for (const r of db.sqlite.prepare('SELECT category, COUNT(*) AS cnt FROM notifications WHERE user_id = ? AND is_read = 0 GROUP BY category').all(req.user.id)) {
+        by[r.category === 'alerts' ? 'administrative_alert' : r.category] = (by[r.category === 'alerts' ? 'administrative_alert' : r.category] || 0) + r.cnt;
+    }
+    const total = Object.values(by).reduce((a, b) => a + b, 0);
+    res.json({ data: { total, by_category: by, by_tab: { all: total, case_lifecycle: by.case_lifecycle + by.case_discussion, messages: by.chat, alerts: by.administrative_alert } } });
 });
 
 app.patch('/api/notifications/:id/read', requireAuth, (req, res) => {
@@ -3597,6 +3779,7 @@ app.post('/api/cases/:id/treatment-plans', ...requireCaseAccess('create_edit_cas
         VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', 'null', ?)
     `).run(req.caseRow.id, title, upper, lower, statusVal, JSON.stringify(statusObj), byField('ipr_chart_file'), byField('container_file'), byField('zip_file'), simLink, desc, formatClinicDateTime());
     const created = formatPlanForApi(req, db.sqlite.prepare('SELECT * FROM treatment_plans WHERE id = ?').get(Number(ins.lastInsertRowid)));
+    notifyCase(req, req.caseRow.id, 'case_lifecycle', 'A treatment plan is ready for review');
     db.insertAuditLog({ user: req.user, action: 'CREATE_TREATMENT_PLAN', resourceType: 'case', resourceId: req.caseRow.id, details: `Created treatment plan ${created.id}`, ip: req.ip });
     res.status(201).json({ success: true, message: 'Treatment plan created successfully', data: created });
 });
@@ -3816,6 +3999,7 @@ function handleApprovePlan(req, res) {
         return res.status(e.status || 409).json({ success: false, message: e.message });
     }
 
+    notifyCase(req, caseId, 'case_lifecycle', 'Treatment plan approved');
     db.insertAuditLog({ user: req.user, action: 'APPROVE_TREATMENT_PLAN', resourceType: 'case', resourceId: caseId, details: `Approved treatment plan ${planId}; generated invoice ${txResult.invObj.invoice_number}`, ip: req.ip });
     res.json({
         success: true,
@@ -3829,7 +4013,7 @@ function handleRejectPlan(req, res) {
     const planId = parseInt(req.params.planId, 10);
     const planRow = db.sqlite.prepare('SELECT * FROM treatment_plans WHERE id = ? AND case_id = ?').get(planId, caseId);
     if (!planRow) return res.status(404).json({ message: 'Treatment plan not found.' });
-    if (planRow.status_value === 'approved' || ['plan-approved', 'in-manufacturing', 'completed'].includes(req.caseRow.status_value)) {
+    if (planRow.status_value === 'approved' || ['plan-approved', 'plan-step-files-needed', 'plan-step-files-ready', 'steps-revision-requested', 'start-manufacturing', 'in-manufacturing', 'ready-to-ship', 'package-in-transit', 'package-delivered', 'completed'].includes(req.caseRow.status?.value)) {
         return res.status(409).json({ success: false, message: 'Already approved or in-production treatment plans cannot be rejected.' });
     }
 
@@ -3848,6 +4032,7 @@ function handleRejectPlan(req, res) {
         return Number(ins.lastInsertRowid);
     });
 
+    notifyCase(req, caseId, 'case_lifecycle', 'Changes requested on the treatment plan');
     db.insertAuditLog({ user: req.user, action: 'REJECT_TREATMENT_PLAN', resourceType: 'case', resourceId: caseId, details: `Requested revision on plan ${planId}`, ip: req.ip });
     res.json({
         success: true,
@@ -3918,13 +4103,14 @@ app.get('/api/clients', requireAuth, (req, res) => {
         return res.status(403).json({ success: false, message: 'Forbidden.' });
     }
     const { page, perPage, offset } = paginateParams(req.query);
-    if (role === 'client') {
+    if (role === 'client' || role === 'sub-client') {
         const row = db.sqlite.prepare('SELECT * FROM clients WHERE id = ?').get(Number(req.user.client_id));
         const data = row ? [db.mapClientRow(row)] : [];
         return res.json({ data, current_page: 1, last_page: 1, per_page: perPage, total: data.length });
     }
-    const total = db.sqlite.prepare('SELECT COUNT(*) AS cnt FROM clients').get().cnt;
-    const rows = db.sqlite.prepare('SELECT * FROM clients ORDER BY id ASC LIMIT ? OFFSET ?').all(perPage, offset).map(db.mapClientRow);
+    const lq = listQuery(req.query, { searchCols: ['name', 'email', 'case_id_prefix'], sortCols: ['id', 'name', 'email', 'case_id_prefix', 'created_at'] });
+    const total = db.sqlite.prepare(`SELECT COUNT(*) AS cnt FROM clients ${lq.whereSql}`).get(...lq.params).cnt;
+    const rows = db.sqlite.prepare(`SELECT * FROM clients ${lq.whereSql} ${lq.orderSql} LIMIT ? OFFSET ?`).all(...lq.params, perPage, offset).map(db.mapClientRow);
     const lastPage = Math.max(1, Math.ceil(total / perPage));
     res.json({ data: rows, current_page: page, last_page: lastPage, per_page: perPage, total });
 });
@@ -3932,7 +4118,7 @@ app.get('/api/clients', requireAuth, (req, res) => {
 app.get('/api/clients/as-filter-options', requireAuth, (req, res) => {
     const role = getUserRole(req.user);
     if (role === 'vendor' || role === 'none') return res.json({ data: [] });
-    const rows = role === 'client'
+    const rows = (role === 'client' || role === 'sub-client')
         ? db.sqlite.prepare('SELECT id, name, case_id_prefix FROM clients WHERE id = ?').all(Number(req.user.client_id))
         : db.sqlite.prepare('SELECT id, name, case_id_prefix FROM clients ORDER BY id ASC').all();
     res.json({ data: rows.map(c => ({ id: c.id, label: c.name, prefix: c.case_id_prefix })) });
@@ -3958,7 +4144,10 @@ app.get('/api/clients/:id', requireAuth, (req, res) => {
     }
     const row = db.sqlite.prepare('SELECT * FROM clients WHERE id = ?').get(clientId);
     if (!row) return res.status(404).json({ message: `Client #${req.params.id} not found.` });
-    res.json({ data: db.mapClientRow(row) });
+    const data = db.mapClientRow(row);
+    // The clinic edit page shows the webhook secret; only admins get it, and only here.
+    if (canUser(req.user, 'manage_users_roles')) data.status_webhook_secret = db.parseJson(row.extra_json, {}).status_webhook_secret;
+    res.json({ data });
 });
 
 app.post('/api/clients', requirePermission('manage_users_roles'), upload.any(), async (req, res) => {
@@ -3984,6 +4173,23 @@ app.post('/api/clients', requirePermission('manage_users_roles'), upload.any(), 
         cleanupUploadedFiles(req);
         return res.status(422).json({ message: 'The prefixes REF and RET are reserved.', errors: { case_id_prefix: ['Reserved for refinements and retainers.'] } });
     }
+    if (db.sqlite.prepare('SELECT 1 FROM clients WHERE UPPER(case_id_prefix) = ?').get(prefix)) {
+        cleanupUploadedFiles(req);
+        return res.status(422).json({ message: 'This case ID prefix is already used by another clinic.', errors: { case_id_prefix: ['This case ID prefix is already used by another clinic.'] } });
+    }
+    // Validate the optional clinic login before inserting the clinic, so a bad login cannot leave an orphan clinic behind.
+    if (body.username) {
+        const uName = sanitizeText(String(body.username).trim());
+        const uEmail = sanitizeText(String(body.email || `${body.username}@velourcare.com`).toLowerCase());
+        if (!isStrongPassword(body.password)) {
+            cleanupUploadedFiles(req);
+            return res.status(422).json({ message: 'Password must be 8+ characters with upper case, lower case and a number.', errors: { password: ['Password must be 8+ characters with upper case, lower case and a number.'] } });
+        }
+        if (db.sqlite.prepare('SELECT 1 FROM users WHERE LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?)').get(uName, uEmail)) {
+            cleanupUploadedFiles(req);
+            return res.status(422).json({ message: 'Username or email is already in use.', errors: { username: ['Username or email is already in use.'] } });
+        }
+    }
     const mfgActive = String(body.is_manufacturing_active || 'NO').toUpperCase() === 'YES' ? 'YES' : 'NO';
     const expActive = String(body.is_express_delivery_active || 'NO').toUpperCase() === 'YES' ? 'YES' : 'NO';
     const subAllowed = String(body.is_sub_clients_allowed || 'NO').toUpperCase() === 'YES' ? 'YES' : 'NO';
@@ -3995,11 +4201,11 @@ app.post('/api/clients', requirePermission('manage_users_roles'), upload.any(), 
     const nowStr = formatClinicDateTime();
     const ins = db.sqlite.prepare(`
         INSERT INTO clients (name, company_title, company_name, email, phone, case_id_prefix, is_manufacturing_active, is_express_delivery_active, is_alphanumeric_case_id_active, is_sub_clients_allowed, last_case_number, country, login_uri, status_json, addresses_json, extra_json, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'YES', ?, 0, ?, ?, ?, ?, '{}', ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'YES', ?, ?, ?, ?, ?, ?, '{}', ?, ?)
     `).run(
         clientName, sanitizeText(String(body.company_title || clientName)), sanitizeText(String(body.company_name || clientName)),
         sanitizeText(String(body.email || '')), sanitizeText(String(body.phone || '+971 4 000 0000')),
-        prefix, mfgActive, expActive, subAllowed,
+        prefix, mfgActive, expActive, subAllowed, Math.max(0, parseInt(body.last_case_number, 10) || 0),
         sanitizeText(String(body.country || 'United Arab Emirates')),
         sanitizeText(String(body.login_uri || prefix).toLowerCase()),
         JSON.stringify({ label: 'Active', color: 'success', value: 'active' }), JSON.stringify(defaultAddrs), nowStr, nowStr
@@ -4067,6 +4273,7 @@ async function updateClientHandler(req, res) {
     if (body.cover_page_content !== undefined && typeof body.cover_page_content === 'string') {
         extra.cover_page_content = sanitizeRichHtml(body.cover_page_content);
     }
+    if (typeof body.bio === 'string') extra.bio = sanitizeRichHtml(body.bio); // shown with innerHTML on the profile page
     const existingAddrs = db.parseJson(existing.addresses_json, []);
     const addrs = rawAddrs !== undefined ? rawAddrs : (Array.isArray(existingAddrs) ? existingAddrs : []);
     db.sqlite.prepare('UPDATE clients SET name = ?, company_title = ?, email = ?, phone = ?, case_id_prefix = ?, country = ?, last_case_number = ?, login_uri = ?, addresses_json = ?, extra_json = ?, updated_at = ? WHERE id = ?')
@@ -4083,85 +4290,92 @@ app.post(['/api/clients/:id/edit', '/api/clients/:id/update-personal-details', '
 app.delete('/api/clients/:id', requirePermission('manage_users_roles'), (req, res) => {
     const clientId = parseInt(req.params.id, 10);
     if (clientId === 1) return res.status(409).json({ success: false, message: 'Primary clinic cannot be deleted.' });
-    const info = db.sqlite.prepare('DELETE FROM clients WHERE id = ?').run(clientId);
+    if (db.sqlite.prepare('SELECT 1 FROM cases WHERE client_id = ? LIMIT 1').get(clientId) || db.sqlite.prepare('SELECT 1 FROM invoices WHERE client_id = ? LIMIT 1').get(clientId)) {
+        return res.status(409).json({ success: false, message: 'This clinic has cases or invoices and cannot be deleted. Set its status to inactive instead.' });
+    }
+    let info;
+    try {
+        info = db.runTransaction(() => {
+            db.sqlite.prepare('DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE client_id = ?)').run(clientId);
+            db.sqlite.prepare("UPDATE users SET status_value = 'inactive', status_json = ?, client_id = NULL WHERE client_id = ?").run(JSON.stringify({ label: 'Inactive', value: 'inactive', color: 'secondary' }), clientId);
+            db.sqlite.prepare('DELETE FROM sub_clients WHERE parent_client_id = ?').run(clientId);
+            return db.sqlite.prepare('DELETE FROM clients WHERE id = ?').run(clientId);
+        });
+    } catch (e) {
+        return res.status(409).json({ success: false, message: 'This clinic still has linked records and cannot be deleted.' });
+    }
     if (!info.changes) return res.status(404).json({ success: false, message: 'Client not found' });
+    db.insertAuditLog({ user: req.user, action: 'CLIENT_DELETED', resourceType: 'client', resourceId: clientId, details: `Deleted clinic ${clientId}`, ip: req.ip });
     res.json({ success: true, message: 'Client deleted successfully' });
 });
 
-app.post('/api/clients/:id/shipment-addresses', requireAuth, (req, res) => {
+// Every address route answers with the whole clinic: the UI replaces its list from data.shipment_addresses.
+function changeClientAddresses(req, res, message, change) {
     const clientId = parseInt(req.params.id, 10);
     if (!canEditClient(req.user, clientId)) return res.status(403).json({ success: false, message: 'Forbidden.' });
     const row = db.sqlite.prepare('SELECT addresses_json, phone FROM clients WHERE id = ?').get(clientId);
     if (!row) return res.status(404).json({ success: false, message: 'Client not found' });
-    const parsedAddrs = db.parseJson(row.addresses_json, []);
-    const addrs = Array.isArray(parsedAddrs) ? parsedAddrs : [];
-    const newId = addrs.length ? Math.max(...addrs.map(a => a.id || 0)) + 1 : 1;
-    const newAddr = {
-        id: newId,
-        is_default: Boolean(req.body?.is_default) || addrs.length === 0,
-        title: sanitizeText(String(req.body?.title || 'Practice Branch Address')),
-        address_line_1: sanitizeText(String(req.body?.address_line_1 || '')),
-        address_line_2: sanitizeText(String(req.body?.address_line_2 || '')),
-        city: sanitizeText(String(req.body?.city || 'Dubai')),
-        state: sanitizeText(String(req.body?.state || 'Dubai')),
-        postal_code: sanitizeText(String(req.body?.postal_code || '00000')),
-        country: sanitizeText(String(req.body?.country || 'United Arab Emirates')),
-        phone: sanitizeText(String(req.body?.phone || row.phone || ''))
-    };
-    if (newAddr.is_default) addrs.forEach(a => { a.is_default = false; });
-    addrs.push(newAddr);
+    const parsed = db.parseJson(row.addresses_json, []);
+    let addrs = Array.isArray(parsed) ? parsed : [];
+    const out = change(addrs, row);
+    if (out === null) return res.status(404).json({ success: false, message: 'Address not found' });
+    if (Array.isArray(out)) addrs = out;
+    if (addrs.length && !addrs.some(a => a.is_default)) addrs[0].is_default = true;
     db.sqlite.prepare('UPDATE clients SET addresses_json = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(addrs), formatClinicDateTime(), clientId);
-    res.json({ success: true, message: 'Shipment address added successfully', data: newAddr });
+    res.json({ success: true, message, data: db.mapClientRow(db.sqlite.prepare('SELECT * FROM clients WHERE id = ?').get(clientId)) });
+}
+function applyAddressFields(addr, body) {
+    const label = body.label ?? body.title;
+    if (label !== undefined) addr.label = addr.title = sanitizeText(String(label));
+    for (const f of ['contact_person', 'phone', 'email', 'address_line_1', 'address_line_2', 'city', 'state', 'postal_code', 'country']) {
+        if (body[f] !== undefined) addr[f] = body[f] === null ? '' : sanitizeText(String(body[f]));
+    }
+}
+const makeDefault = (addrs, id) => addrs.forEach(a => { a.is_default = a.id === id; });
+
+app.post('/api/clients/:id/shipment-addresses', requireAuth, (req, res) => {
+    changeClientAddresses(req, res, 'Shipment address added successfully', (addrs, row) => {
+        const addr = {
+            id: addrs.length ? Math.max(...addrs.map(a => a.id || 0)) + 1 : 1,
+            title: 'Practice Branch Address', label: 'Practice Branch Address', address_line_1: '', address_line_2: '',
+            city: 'Dubai', state: 'Dubai', postal_code: '00000', country: 'United Arab Emirates', phone: row.phone || ''
+        };
+        applyAddressFields(addr, req.body || {});
+        addrs.push(addr);
+        if (req.body?.is_default || addrs.length === 1) makeDefault(addrs, addr.id);
+    });
 });
 
 app.put('/api/clients/:id/shipment-addresses/:addressId', requireAuth, (req, res) => {
-    const clientId = parseInt(req.params.id, 10);
-    if (!canEditClient(req.user, clientId)) return res.status(403).json({ success: false, message: 'Forbidden.' });
-    const row = db.sqlite.prepare('SELECT addresses_json FROM clients WHERE id = ?').get(clientId);
-    if (!row) return res.status(404).json({ success: false, message: 'Client not found' });
-    const parsedAddrs = db.parseJson(row.addresses_json, []);
-    const addrs = Array.isArray(parsedAddrs) ? parsedAddrs : [];
-    const addr = addrs.find(a => a.id === parseInt(req.params.addressId, 10));
-    if (!addr) return res.status(404).json({ success: false, message: 'Address not found' });
-    if (req.body?.title !== undefined) addr.title = sanitizeText(String(req.body.title));
-    if (req.body?.address_line_1 !== undefined) addr.address_line_1 = sanitizeText(String(req.body.address_line_1));
-    if (req.body?.city !== undefined) addr.city = sanitizeText(String(req.body.city));
-    if (req.body?.phone !== undefined) addr.phone = sanitizeText(String(req.body.phone));
-    if (req.body?.is_default) addrs.forEach(a => { a.is_default = (a.id === addr.id); });
-    db.sqlite.prepare('UPDATE clients SET addresses_json = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(addrs), formatClinicDateTime(), clientId);
-    res.json({ success: true, message: 'Shipment address updated successfully', data: addr });
+    changeClientAddresses(req, res, 'Shipment address updated successfully', addrs => {
+        const addr = addrs.find(a => a.id === parseInt(req.params.addressId, 10));
+        if (!addr) return null;
+        applyAddressFields(addr, req.body || {});
+        if (req.body?.is_default) makeDefault(addrs, addr.id);
+    });
 });
 
 app.delete('/api/clients/:id/shipment-addresses/:addressId', requireAuth, (req, res) => {
-    const clientId = parseInt(req.params.id, 10);
-    if (!canEditClient(req.user, clientId)) return res.status(403).json({ success: false, message: 'Forbidden.' });
-    const row = db.sqlite.prepare('SELECT addresses_json FROM clients WHERE id = ?').get(clientId);
-    if (!row) return res.status(404).json({ success: false, message: 'Client not found' });
-    const parsedAddrs = db.parseJson(row.addresses_json, []);
-    const addrs = (Array.isArray(parsedAddrs) ? parsedAddrs : []).filter(a => a.id !== parseInt(req.params.addressId, 10));
-    db.sqlite.prepare('UPDATE clients SET addresses_json = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(addrs), formatClinicDateTime(), clientId);
-    res.json({ success: true, message: 'Shipment address deleted successfully' });
+    changeClientAddresses(req, res, 'Shipment address deleted successfully', addrs => addrs.filter(a => a.id !== parseInt(req.params.addressId, 10)));
 });
 
 app.patch('/api/clients/:id/shipment-addresses/:addressId/set-default', requireAuth, (req, res) => {
-    const clientId = parseInt(req.params.id, 10);
-    if (!canEditClient(req.user, clientId)) return res.status(403).json({ success: false, message: 'Forbidden.' });
-    const row = db.sqlite.prepare('SELECT addresses_json FROM clients WHERE id = ?').get(clientId);
-    if (!row) return res.status(404).json({ success: false, message: 'Client not found' });
-    const targetId = parseInt(req.params.addressId, 10);
-    const parsedAddrs = db.parseJson(row.addresses_json, []);
-    const addrs = Array.isArray(parsedAddrs) ? parsedAddrs : [];
-    addrs.forEach(a => { a.is_default = (a.id === targetId); });
-    db.sqlite.prepare('UPDATE clients SET addresses_json = ? WHERE id = ?').run(JSON.stringify(addrs), clientId);
-    res.json({ success: true, message: 'Default address set successfully' });
+    changeClientAddresses(req, res, 'Default address set successfully', addrs => {
+        const id = parseInt(req.params.addressId, 10);
+        if (!addrs.some(a => a.id === id)) return null;
+        makeDefault(addrs, id);
+    });
 });
 
+// The profile page's "Update Changes" sends only default_shipment_address_id; a missing list must never wipe the saved ones.
 app.put(['/api/clients/:id/update-shipment-addresses', '/api/clients/:id/edit-shipment-addresses'], requireAuth, (req, res) => {
-    const clientId = parseInt(req.params.id, 10);
-    if (!canEditClient(req.user, clientId)) return res.status(403).json({ success: false, message: 'Forbidden.' });
-    const addrs = Array.isArray(req.body?.shipment_addresses || req.body?.addresses) ? (req.body.shipment_addresses || req.body.addresses) : [];
-    db.sqlite.prepare('UPDATE clients SET addresses_json = ? WHERE id = ?').run(JSON.stringify(addrs), clientId);
-    res.json({ success: true, message: 'Shipment addresses saved successfully' });
+    changeClientAddresses(req, res, 'Shipment addresses saved successfully', addrs => {
+        const sent = req.body?.shipment_addresses || req.body?.addresses;
+        const next = Array.isArray(sent) ? sanitizeClientExtra(sent) : addrs;
+        const id = parseInt(req.body?.default_shipment_address_id, 10);
+        if (next.some(a => a.id === id)) makeDefault(next, id);
+        return next;
+    });
 });
 
 // Keys that must never be mass-assigned into clients.extra_json, and the entitlement flags which only admins may change.
@@ -4360,14 +4574,19 @@ app.get('/api/sub-clients/filter-options', requireAuth, (req, res) => {
 
 app.get('/api/sub-clients', requireAuth, (req, res) => {
     const role = getUserRole(req.user);
-    if (!['super-admin', 'admin', 'planner', 'accounts', 'client'].includes(role) || req.user.see_only_own_uploads) {
+    const pinned = role === 'client' || role === 'sub-client';
+    if (!['super-admin', 'admin', 'case-coordinator', 'planner', 'accounts', 'client', 'sub-client'].includes(role) || req.user.see_only_own_uploads) {
         return res.status(403).json({ success: false, message: 'Forbidden.' });
     }
     const { page, perPage, offset } = paginateParams(req.query);
-    const whereSql = role === 'client' ? 'WHERE parent_client_id = ?' : '';
-    const params = role === 'client' ? [Number(req.user.client_id)] : [];
+    // Clinic users are pinned to their own clinic; staff may narrow with filters[client] (the case form does this per clinic).
+    const { whereSql, params, orderSql } = listQuery(req.query, {
+        searchCols: ['name', 'email'], sortCols: ['id', 'name', 'email', 'created_at'],
+        filters: pinned ? {} : { client: 'parent_client_id' },
+        base: pinned ? ['parent_client_id = ?'] : [], baseParams: pinned ? [Number(req.user.client_id)] : []
+    });
     const total = db.sqlite.prepare(`SELECT COUNT(*) AS cnt FROM sub_clients ${whereSql}`).get(...params).cnt;
-    const rows = db.sqlite.prepare(`SELECT * FROM sub_clients ${whereSql} ORDER BY id ASC LIMIT ? OFFSET ?`).all(...params, perPage, offset);
+    const rows = db.sqlite.prepare(`SELECT * FROM sub_clients ${whereSql} ${orderSql} LIMIT ? OFFSET ?`).all(...params, perPage, offset);
     const data = rows.map(r => ({
         id: r.id, name: r.name, email: r.email, phone: r.phone,
         parent_client_id: r.parent_client_id, case_id_prefix: r.case_id_prefix,
@@ -4442,7 +4661,7 @@ app.patch('/api/sub-clients/:id/update-status', requirePermission('manage_users_
 // ==========================================
 app.get('/api/invoices', requireAuth, (req, res) => {
     const role = getUserRole(req.user);
-    if (['planner', 'case-coordinator', 'vendor', 'none'].includes(role)) {
+    if (['planner', 'case-coordinator', 'vendor', 'sub-client', 'none'].includes(role)) {
         return res.status(403).json({ success: false, message: 'Forbidden: You do not have permission to view financial invoices.' });
     }
     const { page, perPage, offset } = paginateParams(req.query);
@@ -4469,6 +4688,15 @@ app.get('/api/invoices', requireAuth, (req, res) => {
         where.push('payment_status = ?');
         params.push(payMap[qPay] || String(req.query.payment_status));
     }
+    // Date filters from the invoice list page (YYYY-MM-DD). Billing period matches on overlap.
+    const day = v => (/^\d{4}-\d{2}-\d{2}$/.test(String(v || '')) ? String(v) : null);
+    for (const [startKey, endKey, startCol, endCol] of [['billing_period_start', 'billing_period_end', 'billing_period_start', 'billing_period_end'],
+        ['created_at_start', 'created_at_end', 'created_at', 'created_at'], ['issued_at_start', 'issued_at_end', 'issued_at', 'issued_at']]) {
+        const from = day(req.query[startKey]);
+        const to = day(req.query[endKey]) || from;
+        if (from) { where.push(`substr(${endCol}, 1, 10) >= ?`); params.push(from); }
+        if (to) { where.push(`substr(${startCol}, 1, 10) <= ?`); params.push(to); }
+    }
     const whereSql = where.length ? 'WHERE ' + where.join(' AND ') : '';
     const total = db.sqlite.prepare(`SELECT COUNT(*) AS cnt FROM invoices ${whereSql}`).get(...params).cnt;
     const rows = db.sqlite.prepare(`SELECT * FROM invoices ${whereSql} ORDER BY id DESC LIMIT ? OFFSET ?`).all(...params, perPage, offset).map(r => db.mapInvoiceRow(r));
@@ -4480,7 +4708,7 @@ app.get('/api/invoices', requireAuth, (req, res) => {
 
 app.get(['/api/invoices/filter-options', '/api/invoices/as-filter-options'], requireAuth, (req, res) => {
     const role = getUserRole(req.user);
-    if (['planner', 'case-coordinator', 'vendor', 'none'].includes(role)) {
+    if (['planner', 'case-coordinator', 'vendor', 'sub-client', 'none'].includes(role)) {
         return res.status(403).json({ success: false, message: 'Forbidden.' });
     }
     const clients = role === 'client'
@@ -4526,7 +4754,7 @@ app.get(['/api/invoices/export', '/api/invoices/export-csv'], requireAuth, (req,
 
 app.get('/api/invoices/:id', requireAuth, (req, res) => {
     const role = getUserRole(req.user);
-    if (['planner', 'case-coordinator', 'vendor', 'none'].includes(role)) {
+    if (['planner', 'case-coordinator', 'vendor', 'sub-client', 'none'].includes(role)) {
         return res.status(403).json({ success: false, message: 'Forbidden: You do not have permission to view financial invoices.' });
     }
     const invRow = db.sqlite.prepare('SELECT * FROM invoices WHERE id = ?').get(parseInt(req.params.id, 10));
@@ -4650,7 +4878,7 @@ app.delete('/api/invoices/:id', requirePermission('delete_anything', 'Forbidden:
     const invId = parseInt(req.params.id, 10);
     const invRow = db.sqlite.prepare('SELECT * FROM invoices WHERE id = ?').get(invId);
     if (!invRow) return res.status(404).json({ success: false, message: 'Invoice not found.' });
-    if (invRow.is_locked || ['issued', 'sent', 'paid'].includes(invRow.document_status) || invRow.payment_status === 'paid') {
+    if (invRow.is_locked || ['issued', 'sent', 'paid'].includes(invRow.document_status) || invRow.payment_status === 'paid' || invRow.amount_paid_fils > 0) {
         return res.status(400).json({ success: false, message: 'Locked: Issued, sent, or paid invoices cannot be deleted. Please issue a credit note.' });
     }
     db.sqlite.prepare('DELETE FROM invoices WHERE id = ?').run(invId);
@@ -4679,8 +4907,8 @@ app.post('/api/invoices/:id/record-payment', requirePermission('create_edit_invo
                 err.status = 404;
                 throw err;
             }
-            if (inv.document_status === 'cancelled') {
-                const err = new Error('Cannot record payment on a cancelled invoice.');
+            if (inv.document_status === 'cancelled' || inv.document_status === 'draft') {
+                const err = new Error('Cannot record payment on a draft or cancelled invoice.');
                 err.status = 409;
                 throw err;
             }
@@ -4730,7 +4958,7 @@ app.post('/api/invoices/:id/mark-paid', requirePermission('create_edit_invoices'
         updated = db.runTransaction(() => {
             const inv = db.sqlite.prepare('SELECT * FROM invoices WHERE id = ?').get(invId);
             if (!inv) { const e = new Error('Invoice not found.'); e.status = 404; throw e; }
-            if (inv.document_status === 'cancelled') { const e = new Error('Cancelled invoice cannot be marked paid.'); e.status = 409; throw e; }
+            if (inv.document_status === 'cancelled' || inv.document_status === 'draft') { const e = new Error('Draft or cancelled invoice cannot be marked paid.'); e.status = 409; throw e; }
             if (inv.payment_status === 'paid' || inv.balance_due_fils <= 0) { const e = new Error('Invoice is already paid.'); e.status = 409; throw e; }
             db.sqlite.prepare('INSERT INTO invoice_payments (invoice_id, amount_fils, method, reference, recorded_by, created_at) VALUES (?, ?, ?, ?, ?, ?)')
                 .run(invId, inv.balance_due_fils, 'Manual Mark Paid', `MARKPAID-${invId}-${Date.now()}`, req.user.id, new Date().toISOString());
@@ -4786,6 +5014,9 @@ app.post('/api/invoices/:id/checkout', requireAuth, (req, res) => {
 app.post('/api/invoices/:id/submit-payment-proof', requireAuth, (req, res, next) => {
     const inv = db.sqlite.prepare('SELECT * FROM invoices WHERE id = ?').get(parseInt(req.params.id, 10));
     if (!inv || !canAccessInvoice(req.user, inv)) return res.status(404).json({ success: false, message: 'Invoice not found.' });
+    if (!['issued', 'sent', 'payment_submitted'].includes(inv.document_status) || inv.payment_status === 'paid') {
+        return res.status(409).json({ success: false, message: 'Payment proof can only be submitted on an issued, unpaid invoice.' });
+    }
     req.invoiceRow = inv;
     next();
 }, upload.single('payment_proof'), async (req, res) => {
@@ -4807,8 +5038,9 @@ app.get('/api/vendors', requireAuth, (req, res) => {
         return res.status(403).json({ success: false, message: 'Forbidden.' });
     }
     const { page, perPage, offset } = paginateParams(req.query);
-    const total = db.sqlite.prepare('SELECT COUNT(*) AS cnt FROM vendors').get().cnt;
-    const rows = db.sqlite.prepare('SELECT * FROM vendors ORDER BY id ASC LIMIT ? OFFSET ?').all(perPage, offset).map(v => ({
+    const lq = listQuery(req.query, { searchCols: ['name', 'email'], sortCols: ['id', 'name', 'email', 'created_at'] });
+    const total = db.sqlite.prepare(`SELECT COUNT(*) AS cnt FROM vendors ${lq.whereSql}`).get(...lq.params).cnt;
+    const rows = db.sqlite.prepare(`SELECT * FROM vendors ${lq.whereSql} ${lq.orderSql} LIMIT ? OFFSET ?`).all(...lq.params, perPage, offset).map(v => ({
         id: v.id, name: v.name, email: v.email, phone: v.phone,
         status: db.parseJson(v.status_json, {}), services: db.parseJson(v.services_json, []),
         ...db.parseJson(v.extra_json, {}), created_at: v.created_at
@@ -4836,7 +5068,7 @@ app.get('/api/vendors/:id', requireAuth, (req, res) => {
     if (!['super-admin', 'admin', 'planner', 'vendor'].includes(role)) return res.status(403).json({ success: false, message: 'Forbidden.' });
     const v = db.sqlite.prepare('SELECT * FROM vendors WHERE id = ?').get(parseInt(req.params.id, 10));
     if (!v) return res.status(404).json({ message: 'Vendor not found.' });
-    res.json({ data: { id: v.id, name: v.name, email: v.email, phone: v.phone, status: db.parseJson(v.status_json, {}), services: db.parseJson(v.services_json, []) } });
+    res.json({ data: { ...db.parseJson(v.extra_json, {}), id: v.id, name: v.name, vendor_name: v.name, email: v.email, phone: v.phone, status: db.parseJson(v.status_json, {}), services: db.parseJson(v.services_json, []) } });
 });
 
 app.post('/api/vendors', requirePermission('manage_users_roles'), upload.single('logo'), async (req, res) => {
@@ -4847,11 +5079,31 @@ app.post('/api/vendors', requirePermission('manage_users_roles'), upload.single(
         return res.status(400).json({ success: false, message: 'Vendor name is required.' });
     }
     const name = sanitizeText(rawName.trim());
+    // Optional lab login, validated before anything is saved so the form never reports success without creating it.
+    const loginName = typeof req.body?.username === 'string' ? sanitizeText(req.body.username.trim()) : '';
+    if (loginName) {
+        const loginEmail = String(req.body?.email || '').trim().toLowerCase();
+        if (!isStrongPassword(req.body?.password) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(loginEmail)) {
+            cleanupUploadedFiles(req);
+            return res.status(422).json({ success: false, message: 'A lab login needs a valid email and a password of 8+ characters with upper case, lower case and a number.', errors: { password: ['Valid email and strong password required.'] } });
+        }
+        if (db.sqlite.prepare('SELECT 1 FROM users WHERE LOWER(username) = LOWER(?) OR LOWER(email) = ?').get(loginName, loginEmail)) {
+            cleanupUploadedFiles(req);
+            return res.status(422).json({ success: false, message: 'Username or email is already in use.', errors: { username: ['Username or email is already in use.'] } });
+        }
+    }
     const email = sanitizeText(String(req.body?.email || 'lab@velourcare.com'));
     const phone = sanitizeText(String(req.body?.phone || ''));
     const extra = { country: sanitizeText(String(req.body?.country || '')), services_count: 0, logo_url: req.file ? `/uploads/${req.file.filename}` : null };
     const ins = db.sqlite.prepare('INSERT INTO vendors (name, email, phone, status_json, services_json, extra_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
         .run(name, email, phone, JSON.stringify({ label: 'Active', value: 'active', color: 'success' }), '[]', JSON.stringify(extra), formatClinicDateTime());
+    if (loginName) {
+        const { hash, salt } = await hashPasswordAsync(req.body.password);
+        db.sqlite.prepare(`
+            INSERT INTO users (name, full_name, first_name, last_name, username, email, phone, role_slug, gender, is_super_admin, client_id, see_only_own_uploads, status_value, status_json, profile_pic_url, password_hash, password_salt, permissions_json, integrations_json, extra_json, created_at)
+            VALUES (?, ?, ?, 'Lab', ?, ?, ?, 'vendor', 'other', 0, NULL, 0, 'active', ?, '/assets/velourcare-square.png', ?, ?, ?, '{}', '{}', ?)
+        `).run(name, name, name.split(' ')[0] || 'Lab', loginName, email.toLowerCase(), phone, JSON.stringify({ label: 'Active', value: 'active', color: 'success' }), hash, salt, JSON.stringify(ROLE_DEFAULT_PERMS.vendor || []), formatClinicDateTime());
+    }
     res.json({ success: true, message: 'Vendor created successfully', data: { id: Number(ins.lastInsertRowid), name, email, phone, ...extra } });
 });
 
@@ -5106,8 +5358,8 @@ app.get('/api/patients', requireAuth, (req, res) => {
         name: c.patient_name,
         gender: c.patient_gender,
         age: c.patient_age,
-        email: c.patient_email,
-        phone: c.patient_phone,
+        email: req.user.role_slug === 'vendor' ? null : c.patient_email,
+        phone: req.user.role_slug === 'vendor' ? null : c.patient_phone,
         case_id: c.case_id,
         status: db.parseJson(c.status_json, {})
     }));
@@ -5156,7 +5408,7 @@ async function updatePatientHandler(req, res) {
     res.json({
         success: true,
         message: 'Patient details updated successfully',
-        data: { id: c.id, name, gender, email, phone, address, date_of_birth: dob, national_id: nationalId, residency_type: residency, medical_history: medHistory }
+        data: { id: c.id, name, gender, email, phone, address, date_of_birth: dob, dateOfBirth: dob, national_id: nationalId, nationalId, residency_type: residency, residencyType: residency, medical_history: medHistory, medicalHistory: medHistory }
     });
 }
 
@@ -5167,13 +5419,17 @@ app.post('/api/patients/:id', ...requireCaseAccess('create_edit_case'), upload.a
 // 10. STRIPE, API CREDENTIALS & WEBSOCKET AUTH
 // ==========================================
 app.get('/api/stripe/platform-status', requireBillingRead, (req, res) => {
-    res.json({ data: { connected: true, configured: true, webhook_configured: true, livemode: false, account_id: 'acct_velourcare_platform', currency: 'AED', payouts_enabled: true, charges_enabled: true } });
+    // shortcut: status only reflects whether keys are set; there is no live Stripe charge flow yet (checkout just returns to the invoice page).
+    const key = String(process.env.STRIPE_SECRET_KEY || '');
+    const configured = Boolean(key);
+    res.json({ data: { connected: configured, configured, webhook_configured: Boolean(process.env.STRIPE_WEBHOOK_SECRET), livemode: key.startsWith('sk_live'), account_id: configured ? 'acct_velourcare_platform' : null, currency: 'AED', payouts_enabled: configured, charges_enabled: configured } });
 });
 
 app.get('/api/clients/:id/stripe-connect', requireAuth, (req, res) => {
     const clientId = parseInt(req.params.id, 10);
     if (!canAccessClient(req.user, clientId)) return res.status(403).json({ success: false, message: 'Forbidden.' });
-    res.json({ data: { connected: true, has_account: true, stripe_account_id: `acct_clinic_${clientId}`, onboarded: true, details_submitted: true, charges_enabled: true, payouts_enabled: true } });
+    const on = Boolean(process.env.STRIPE_SECRET_KEY);
+    res.json({ data: { connected: on, has_account: on, stripe_account_id: on ? `acct_clinic_${clientId}` : null, onboarded: on, details_submitted: on, charges_enabled: on, payouts_enabled: on } });
 });
 
 app.post('/api/clients/:id/stripe-connect/onboard', requirePermission('manage_users_roles'), (req, res) => {
@@ -5313,7 +5569,7 @@ app.get('/api/audit-logs', requirePermission('view_audit_log', 'Forbidden: Audit
     res.json({ success: true, total, current_page: page, per_page: perPage, data: rows });
 });
 
-app.post('/api/admin/backups/create', requirePermission('manage_users_roles', 'Forbidden: Super Administrator access required.'), async (req, res) => {
+app.post('/api/admin/backups/create', requirePermission('manage_users_roles', 'Forbidden: Super Administrator access required.'), (req, res, next) => req.user.is_super_admin ? next() : res.status(403).json({ success: false, message: 'Forbidden: Super Administrator access required.' }), async (req, res) => {
     const { createBackup } = require('./scripts/backup.js');
     const cfInventory = isCloudflare
         ? db.sqlite.prepare('SELECT filename AS name, total_size AS size, created_at AS mtime FROM stored_files ORDER BY created_at DESC').all()
@@ -5338,7 +5594,7 @@ app.post('/api/admin/backups/create', requirePermission('manage_users_roles', 'F
     res.json(result);
 });
 
-app.post('/api/admin/backups/restore', requirePermission('manage_users_roles', 'Forbidden: Super Administrator access required.'), async (req, res) => {
+app.post('/api/admin/backups/restore', requirePermission('manage_users_roles', 'Forbidden: Super Administrator access required.'), (req, res, next) => req.user.is_super_admin ? next() : res.status(403).json({ success: false, message: 'Forbidden: Super Administrator access required.' }), async (req, res) => {
     const { restoreBackup } = require('./scripts/restore.js');
     if (isCloudflare) {
         let backupPayload = null;
@@ -5367,7 +5623,7 @@ app.post('/api/admin/backups/restore', requirePermission('manage_users_roles', '
     res.json(result);
 });
 
-app.get('/api/admin/storage-status', requirePermission('manage_users_roles', 'Forbidden: Super Administrator access required.'), (req, res) => {
+app.get('/api/admin/storage-status', requirePermission('manage_users_roles', 'Forbidden: Super Administrator access required.'), (req, res, next) => req.user.is_super_admin ? next() : res.status(403).json({ success: false, message: 'Forbidden: Super Administrator access required.' }), (req, res) => {
     const storedFilesCount = db.sqlite.prepare('SELECT COUNT(*) AS cnt FROM stored_files').get()?.cnt ?? 0;
     res.json({
         success: true,
@@ -5502,13 +5758,13 @@ app.get('/api/files/signed-download', (req, res) => {
     return sendProtectedFile(res, safeName, { asDownload: true });
 });
 
-app.get('/uploads/:filename', (req, res) => {
+app.get(['/uploads/:filename', '/storage/uploads/:filename'], (req, res) => {
     if (!req.user) {
         return res.status(401).json({ message: 'Unauthenticated. PHI scan assets require an authorized session.' });
     }
     const role = getUserRole(req.user);
-    if (role === 'accounts' || role === 'none') {
-        return res.status(403).json({ message: 'Forbidden: Accounts and unauthorized roles cannot access clinical scan assets.' });
+    if (role === 'none') {
+        return res.status(403).json({ message: 'Forbidden: Unauthorized roles cannot access clinical scan assets.' });
     }
 
     const safeName = path.basename(String(req.params.filename || ''));
@@ -5600,7 +5856,7 @@ if (!isCloudflare) {
         dotfiles: 'allow',
         setHeaders: (res, filePath) => {
             const base = path.basename(filePath);
-            if (base === 'forgot-password-By95susP.js' || base === 'index-5EUXN9UG.js' || base === 'vc-portal-runtime.js') {
+            if (base === 'forgot-password-By95susP.js' || base === 'index-5EUXN9UG.js' || base === 'vc-portal-runtime.js' || base === 'vc-simulation.js') {
                 res.setHeader('Cache-Control', 'no-cache, must-revalidate');
             } else if (/[.-][A-Za-z0-9_-]{8}\.(?:js|mjs|css|png|jpe?g|gif|svg|ico|webp|woff2?)$/i.test(base)) {
                 res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');

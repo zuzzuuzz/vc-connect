@@ -421,6 +421,7 @@ function createDatabase(customPath = null, options = {}) {
             file_url TEXT NOT NULL,
             file_size TEXT,
             mime_type TEXT,
+            file_type TEXT,
             created_at TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_case_attachments_case_id ON case_attachments(case_id);
@@ -545,6 +546,7 @@ function createDatabase(customPath = null, options = {}) {
             title TEXT NOT NULL,
             message TEXT NOT NULL,
             is_read INTEGER NOT NULL DEFAULT 0,
+            action_destination TEXT,
             created_at TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_notifications_user_id ON notifications(user_id, is_read, created_at DESC);
@@ -632,8 +634,14 @@ function createDatabase(customPath = null, options = {}) {
         return forD1 ? stmts.filter(s => !/\b(?:stored_file_chunks|stored_backups)\b/i.test(s)) : stmts;
     }
 
-    try { sqlite.exec("ALTER TABLE bank_accounts ADD COLUMN extra_json TEXT DEFAULT '{}'"); } catch (e) {}
-    try { sqlite.exec("ALTER TABLE case_comments ADD COLUMN is_internal INTEGER NOT NULL DEFAULT 0"); } catch (e) {}
+    // Column additions; worker.js replays these on D1 too, otherwise replicated INSERTs name a column D1 lacks.
+    const COLUMN_MIGRATIONS = [
+        "ALTER TABLE bank_accounts ADD COLUMN extra_json TEXT DEFAULT '{}'",
+        "ALTER TABLE case_comments ADD COLUMN is_internal INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE case_attachments ADD COLUMN file_type TEXT",
+        "ALTER TABLE notifications ADD COLUMN action_destination TEXT"
+    ];
+    for (const m of COLUMN_MIGRATIONS) { try { sqlite.exec(m); } catch (e) {} }
 
     function runTransaction(fn) {
         if (typeof options.transactionSync === 'function') {
@@ -661,8 +669,9 @@ function createDatabase(customPath = null, options = {}) {
     function mapClientRow(row) {
         if (!row) return null;
         const r = plain(row);
-        const addrs = parseJson(r.addresses_json, []);
+        const addrs = [].concat(parseJson(r.addresses_json, []) || []).map(a => ({ label: a.title, ...a })); // older rows only have title
         const extra = parseJson(r.extra_json, {});
+        delete extra.status_webhook_secret; // shown once by the regenerate route, never echoed in client payloads
         const status = parseJson(r.status_json, { label: 'Active', color: 'success', value: 'active' });
         const liveCasesCount = sqlite.prepare('SELECT COUNT(*) AS cnt FROM cases WHERE client_id = ? AND is_archived = 0').get(r.id)?.cnt ?? 0;
         const liveSubClientsCount = sqlite.prepare('SELECT COUNT(*) AS cnt FROM sub_clients WHERE parent_client_id = ?').get(r.id)?.cnt ?? 0;
@@ -788,6 +797,8 @@ function createDatabase(customPath = null, options = {}) {
             patient_address: r.patient_address,
             patient_medical_history: r.patient_medical_history,
             patient: {
+                id: r.id, // patient routes are keyed by the case id
+                dateOfBirth: r.patient_dob,
                 name: r.patient_name,
                 email: r.patient_email,
                 age: r.patient_age,
@@ -870,9 +881,13 @@ function createDatabase(customPath = null, options = {}) {
             uploader_id: r.uploader_id,
             disk_filename: r.disk_filename,
             name: r.original_name,
+            original_name: r.original_name,
             file_url: r.file_url,
+            file_path: r.file_url,
             file_size: r.file_size,
             type: r.mime_type,
+            mime_type: r.mime_type,
+            file_type: r.file_type,
             created_at: r.created_at
         };
     }
@@ -1713,6 +1728,8 @@ function createDatabase(customPath = null, options = {}) {
     // shortcut: excludes users/sessions so plaintext backups never hold auth secrets; upgrade to encrypted `VACUUM INTO` for full user restore.
     function restoreSnapshot(snapshot = {}) {
         return runTransaction(() => {
+            // DELETE FROM clients nulls users.client_id (ON DELETE SET NULL); users are not in the backup, so re-link them after.
+            const userClinics = sqlite.prepare('SELECT id, client_id FROM users WHERE client_id IS NOT NULL').all();
             if (snapshot.rawTables && typeof snapshot.rawTables === 'object') {
                 for (let i = BACKUP_TABLES.length - 1; i >= 0; i--) {
                     const t = BACKUP_TABLES[i];
@@ -1743,6 +1760,8 @@ function createDatabase(customPath = null, options = {}) {
                     }
                 }
             }
+            const relink = sqlite.prepare('UPDATE users SET client_id = ? WHERE id = ? AND client_id IS NULL AND EXISTS (SELECT 1 FROM clients WHERE id = ?)');
+            for (const u of userClinics) relink.run(u.client_id, u.id, u.client_id);
             const casesRestored = sqlite.prepare('SELECT COUNT(*) AS cnt FROM cases').get().cnt;
             const invoicesRestored = sqlite.prepare('SELECT COUNT(*) AS cnt FROM invoices').get().cnt;
             return { casesRestored, invoicesRestored };
@@ -1782,6 +1801,7 @@ function createDatabase(customPath = null, options = {}) {
         recordStoredFileMeta,
         getStoredFileMeta,
         getSchemaStatements,
+        COLUMN_MIGRATIONS,
         exportTableDump,
         D1_SYNC_TABLES,
         pruneExpired,
