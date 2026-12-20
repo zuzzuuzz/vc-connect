@@ -166,6 +166,14 @@ const login = async u => (await api('POST', '/api/auth/login', null, { username:
         assert.strictEqual((await api('DELETE', '/api/cases/3/treatment-plans/' + ppPlan, ppT)).status, 200, 'granted delete right works');
         assert((await api('GET', '/api/auth/user', ppT)).json.permissions.includes('view_cases'), 'saving extras keeps the rights from the role');
         assert((await api('GET', '/api/cases/3/activities', ppT)).text.includes('Uploaded step file steps.rar'), 'upload history names the file');
+        // Post-processing sees only cases marked ready for manufacturing, and a case leaves its list once moved on.
+        const ppCases = (await api('GET', '/api/cases?per_page=50', ppT)).json.data;
+        assert(ppCases.length > 0 && ppCases.every(c => c.status.value === 'start-manufacturing'), 'post-processing lists only ready-for-manufacturing cases');
+        const notReady = (await api('GET', '/api/cases?per_page=50', admin)).json.data.find(c => c.status.value !== 'start-manufacturing');
+        assert.strictEqual((await api('GET', '/api/cases/' + notReady.id, ppT)).status, 403, 'post-processing cannot open any other case');
+        assert.strictEqual((await api('PATCH', '/api/cases/3/status', ppT, { status: 'in-manufacturing' })).status, 200, 'post-processing moves the case to the next phase');
+        assert.strictEqual((await api('GET', '/api/cases/3', ppT)).status, 403, 'and it then leaves their list');
+        await api('PATCH', '/api/cases/3/status', admin, { status: 'start-manufacturing' });
         // QC: a lone QC sees every case; with two, each sees only the cases assigned to them.
         const caseIds = async tok => (await api('GET', '/api/cases?per_page=50', tok)).json.data.map(c => c.id);
         const qcSeen = await caseIds(qcT);

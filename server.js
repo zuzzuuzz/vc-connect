@@ -902,11 +902,14 @@ function canAccessCase(user, caseRow, action = 'view_all_cases') {
     if (!user || !caseRow || caseRow.is_archived) return false;
     const role = getUserRole(user);
     if (role === 'accounts' || role === 'none') return false;
+    if (role === 'post-processing' && (caseRow.status?.value || caseRow.status_value) !== POST_PROCESSING_STATUS) return false;
     if (role === 'qa' && (PRE_QC_STATUSES.includes(caseRow.status?.value || caseRow.status_value) || (Number(caseRow.qa_id || 0) !== Number(user.id) && !(isOnlyQc(user) && !caseRow.qa_id)))) return false;
     return canUser(user, action, caseRow);
 }
 // QC sees nothing until the planner has marked the case ready for QC.
 const PRE_QC_STATUSES = ['draft', 'newly-created', 'awaiting-doc-input', 'clinical-review', 'in-planning', 'plan-needs-correction'];
+// Post-processing works only on cases QC has marked ready for manufacturing; once they move it on, it leaves their list.
+const POST_PROCESSING_STATUS = 'start-manufacturing';
 function isOnlyQc(user) {
     return db.sqlite.prepare("SELECT COUNT(*) AS cnt FROM users WHERE role_slug = 'qa' AND status_value = 'active' AND id != ?").get(Number(user.id)).cnt === 0;
 }
@@ -1179,6 +1182,8 @@ function buildCaseScopeSql(user, { alias = '', applyMyCasesOnly = false } = {}) 
         clauses.push(isOnlyQc(user) ? `(${mine} = ? OR ${mine} IS NULL)` : `${mine} = ?`);
         clauses.push(`${pfx}status_value NOT IN (${PRE_QC_STATUSES.map(v => `'${v}'`).join(', ')})`);
         params.push(Number(user.id));
+    } else if (role === 'post-processing') {
+        clauses.push(`${pfx}status_value = '${POST_PROCESSING_STATUS}'`);
     } else if (role === 'vendor') {
         clauses.push(`(${pfx}status_value IN (${VENDOR_VISIBLE_STATUSES.map(v => `'${v}'`).join(', ')}) OR ${pfx}vendor_id = ?)`);
         params.push(Number(user.id));
@@ -3108,7 +3113,7 @@ const ALLOWED_CASE_STATUSES = new Set(Object.keys(CASE_STATUS_MAP));
 const ROLE_STATUSES = {
     planner: ['check-plan-quality'],
     qa: ['start-manufacturing'],
-    'post-processing': ['treatment-plan-uploaded', 'plan-step-files-ready']
+    'post-processing': ['treatment-plan-uploaded', 'plan-step-files-ready', 'in-manufacturing']
 };
 // Fine-grained rights (plans, step files) come from the user's permission list; admins always pass.
 const needPerm = perm => (req, res, next) => (['super-admin', 'admin'].includes(getUserRole(req.user)) || (req.user?.permissions || []).includes(perm))
