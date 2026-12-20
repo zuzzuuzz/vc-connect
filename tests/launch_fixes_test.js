@@ -174,6 +174,12 @@ const login = async u => (await api('POST', '/api/auth/login', null, { username:
         assert.strictEqual((await api('PATCH', '/api/cases/3/status', ppT, { status: 'in-manufacturing' })).status, 200, 'post-processing moves the case to the next phase');
         assert.strictEqual((await api('GET', '/api/cases/3', ppT)).status, 403, 'and it then leaves their list');
         await api('PATCH', '/api/cases/3/status', admin, { status: 'start-manufacturing' });
+        // A simulation link keeps every parameter (the viewer's password is the second one); a script link is refused.
+        const simUrl = 'https://viewer.example.com/?mlink=https://cases.example.com/a/b.iiwgl&p=SECRET';
+        const simPlan = await api('POST', '/api/cases/3/treatment-plans', admin, { title: 'Sim', simulation_link: simUrl });
+        assert.strictEqual(simPlan.json.data.simulation_link, simUrl, 'simulation link is stored unchanged');
+        const badPlan = await api('POST', '/api/cases/3/treatment-plans', admin, { title: 'Bad', simulation_link: 'javascript:alert(1)' });
+        assert(!String(badPlan.json.data.simulation_link).includes('javascript'), 'a script link is not stored');
         // QC: a lone QC sees every case; with two, each sees only the cases assigned to them.
         const caseIds = async tok => (await api('GET', '/api/cases?per_page=50', tok)).json.data.map(c => c.id);
         const qcSeen = await caseIds(qcT);

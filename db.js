@@ -1646,6 +1646,14 @@ function createDatabase(customPath = null, options = {}) {
         });
     }
 
+    // Simulation links were saved HTML-escaped, which broke every link with more than one parameter.
+    if (!sqlite.prepare("SELECT value_json FROM portal_settings WHERE key = 'r3_simlink_v1'").get()) {
+        runTransaction(() => {
+            sqlite.prepare("UPDATE treatment_plans SET simulation_link = REPLACE(simulation_link, '&amp;', '&') WHERE simulation_link LIKE '%&amp;%'").run();
+            sqlite.prepare("INSERT OR REPLACE INTO portal_settings (key, value_json) VALUES ('r3_simlink_v1', '\"1\"')").run();
+        });
+    }
+
     // QC narrowed to three rights; doctors lose the clinic list and gain sub-client management.
     if (!sqlite.prepare("SELECT value_json FROM portal_settings WHERE key = 'r3_roles_v4'").get()) {
         runTransaction(() => {

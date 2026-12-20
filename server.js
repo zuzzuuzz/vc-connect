@@ -72,6 +72,16 @@ function formatClinicDateTime(date = new Date()) {
     return `${get('year')}-${get('month')}-${get('day')} ${hh}:${get('minute')}`;
 }
 
+// A link must reach the browser exactly as typed: HTML-escaping it turns "&" into "&amp;" and drops every parameter after the first
+// (the 3D viewer then loses its password). Only http(s) links and our own /paths are kept; anything else falls back.
+function cleanLink(raw, fallback) {
+    const str = String(raw || '').trim();
+    if (/^\/[A-Za-z0-9/_.?=&%-]*$/.test(str) && !str.startsWith('//')) return str;
+    try {
+        const url = new URL(str);
+        return ['http:', 'https:'].includes(url.protocol) ? url.href : fallback;
+    } catch (e) { return fallback; }
+}
 function sanitizeText(str) {
     if (typeof str !== 'string') return str;
     return str
@@ -3919,7 +3929,7 @@ app.post('/api/cases/:id/treatment-plans', ...requireCaseAccess('view_all_cases'
     const title = sanitizeText(String(body.title || `Plan - Case ${req.caseRow.case_id}`).trim()) || `Plan - Case ${req.caseRow.case_id}`;
     const upper = Math.max(0, parseInt(body.upper_aligner_count ?? req.caseRow.upper_aligners ?? 0, 10) || 0);
     const lower = Math.max(0, parseInt(body.lower_aligner_count ?? req.caseRow.lower_aligners ?? 0, 10) || 0);
-    const simLink = sanitizeText(String(body.simulation_link || `/simulation/${req.caseRow.id}`));
+    const simLink = cleanLink(body.simulation_link, `/simulation/${req.caseRow.id}`);
     const desc = sanitizeRichHtml(String(body.description || ''));
     const statusVal = sanitizeText(String(body.status || 'pending-review').toLowerCase());
     const statusObj = { value: statusVal, label: statusVal === 'client-review-pending' ? 'Client Review Pending' : 'Pending Review', color: 'info' };
@@ -3948,7 +3958,7 @@ async function updateTreatmentPlanHandler(req, res) {
     const title = body.title !== undefined ? sanitizeText(String(body.title)) : row.title;
     const upper = body.upper_aligner_count !== undefined ? (parseInt(body.upper_aligner_count, 10) || 0) : row.upper_aligner_count;
     const lower = body.lower_aligner_count !== undefined ? (parseInt(body.lower_aligner_count, 10) || 0) : row.lower_aligner_count;
-    const simLink = body.simulation_link !== undefined ? sanitizeText(String(body.simulation_link)) : row.simulation_link;
+    const simLink = body.simulation_link !== undefined ? cleanLink(body.simulation_link, row.simulation_link) : row.simulation_link;
     const desc = body.description !== undefined ? sanitizeRichHtml(String(body.description)) : row.description;
     const files = Array.isArray(req.files) ? req.files : [];
     const byField = (fn, cur) => { const f = files.find(x => x.fieldname === fn); return f ? `/uploads/${f.filename}` : cur; };
