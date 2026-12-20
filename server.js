@@ -5984,25 +5984,6 @@ app.get(['/uploads/:filename', '/storage/uploads/:filename'], (req, res) => {
 // ==========================================
 // 13. STATIC ASSETS, SPA ROUTING & ERROR HANDLER
 // ==========================================
-let toothUpperPng = null;
-let toothLowerPng = null;
-if (!isCloudflare) {
-    try {
-        const pdeCss = fs.readFileSync(path.join(publicAssets, 'PlanDocumentEditor-BrVsAYuJ.css'), 'utf8');
-        const tooth5Matches = [...pdeCss.matchAll(/\.tooth5[^{]*\{[^}]*data:image\/png;base64,([A-Za-z0-9+/=]+)/g)];
-        if (tooth5Matches[0]) toothUpperPng = Buffer.from(tooth5Matches[0][1], 'base64');
-        if (tooth5Matches[1]) toothLowerPng = Buffer.from(tooth5Matches[1][1], 'base64');
-    } catch (e) {}
-}
-
-app.get(['/assets/upper6-C5ObMAwt.png', '/assets/upper7-CtcT41Dj.png', '/assets/upper8-B5Yj-OMZ.png'], (req, res) => {
-    if (toothUpperPng) return res.type('image/png').send(toothUpperPng);
-    return sendAssetOrFile(res, path.resolve(publicAssets, 'jaw-upper-D8nLedCp.png'), '/assets/jaw-upper-D8nLedCp.png');
-});
-app.get(['/assets/lower6-CM-WYnnG.png', '/assets/lower7-64ktcKpW.png', '/assets/lower8-D8b4R0Bu.png'], (req, res) => {
-    if (toothLowerPng) return res.type('image/png').send(toothLowerPng);
-    return sendAssetOrFile(res, path.resolve(publicAssets, 'jaw-lower-krjAroEx.png'), '/assets/jaw-lower-krjAroEx.png');
-});
 app.get(['/images/cover-pattern.png', '/images/modal-bg.png'], (req, res) => {
     return sendAssetOrFile(res, path.resolve(publicAssets, 'chat-bg-pattern-Wh8Pe75p.png'), '/assets/chat-bg-pattern-Wh8Pe75p.png');
 });
