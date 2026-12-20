@@ -91,7 +91,7 @@ async function api(method, urlPath, token, body = undefined) {
         assert.strictEqual((await api('POST', '/broadcasting/auth', noneUser, { socket_id: '1.2', channel_name: 'private-client.1.cases' })).status, 403, 'noneUser blocked from client 1 channel');
 
         // SEC-04 sanitized vto_intro_html
-        const putDoc = await api('PUT', '/api/cases/1/treatment-plans/1/document', planner, {
+        const putDoc = await api('PUT', '/api/cases/1/treatment-plans/1/document', admin, {
             plan_document_data: { pdf_pages: { vto_intro_html: '<p>Safe</p><img src=x onerror=alert(1)><form action="https://evil.test"></form>' } }
         });
         assert.strictEqual(putDoc.status, 200);
@@ -129,7 +129,7 @@ async function api(method, urlPath, token, body = undefined) {
         assert.strictEqual(authDoc.json.assigned_role_modal.id, 1, 'doctor assigned_role_modal.id matches client_id 1');
         assert(authDoc.json.permissions.includes('evaluate_treatment_plans'), 'doctor has evaluate_treatment_plans');
         const authPlanner = await api('GET', '/api/auth/user', planner);
-        assert(authPlanner.json.permissions.includes('view_treatment_plans'), 'planner has view_treatment_plans');
+        assert.deepStrictEqual(authPlanner.json.permissions.slice().sort(), ['change_case_status', 'view_cases'], 'planner only views cases and sends them to QC');
 
         // DEV-02 real backup/restore verification
         const bak = await api('POST', '/api/admin/backups/create', admin, {});

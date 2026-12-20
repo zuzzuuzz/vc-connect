@@ -23,7 +23,7 @@ const hasOwn = (obj, k) => typeof k === 'string' && Object.prototype.hasOwnPrope
 const isPlainScalar = v => v === undefined || v === null || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean';
 const ROLE_LABELS = {
     'super-admin': 'Super Admin', admin: 'Admin', 'case-coordinator': 'Case Coordinator',
-    planner: 'CAD Planner', client: 'Doctor', 'sub-client': 'Sub Client',
+    planner: 'CAD Planner', qa: 'Quality Checker (QC)', 'post-processing': 'Post Processing', client: 'Doctor', 'sub-client': 'Sub Client',
     vendor: 'Production Lab', accounts: 'Accounts', none: 'Unassigned'
 };
 const roleObj = slug => ({ value: slug || 'none', label: ROLE_LABELS[slug] || slug || 'Unassigned' });
@@ -39,6 +39,7 @@ function getDummyAuthPad() {
     return dummyAuthPad;
 }
 // Vendors keep a case through shipping, otherwise it vanishes the moment they mark it ready-to-ship.
+const MANUFACTURING_DURATION = '2 Days'; // shortcut: one lab, one fixed turnaround; make it a per-lab setting when a second lab is added
 const VENDOR_VISIBLE_STATUSES = ['plan-step-files-ready', 'start-manufacturing', 'in-manufacturing', 'ready-to-ship', 'package-in-transit', 'package-delivered'];
 const PUBLIC_SAMPLE_UPLOADS = new Set(['sample-treatment-models.zip', 'sample-treatment-container.o3c', 'velourcare-ipr-chart-sample.pdf', 'sample-ipr-chart-protocol.pdf']);
 
@@ -228,7 +229,7 @@ function calculateInvoiceTotalsServerSide(rawItems, discountPercent = 0, taxRate
 // FILE STORAGE, EXTENSION & MAGIC BYTE VALIDATION + APP FACTORY
 // ==========================================
 const DANGEROUS_EXTS = ['.exe', '.html', '.htm', '.js', '.mjs', '.cjs', '.php', '.sh', '.bat', '.cmd', '.vbs', '.py', '.msi', '.dll', '.com', '.svg', '.ps1'];
-const ALLOWED_UPLOAD_EXTS = ['.stl', '.ply', '.obj', '.pdf', '.png', '.jpg', '.jpeg', '.webp', '.gif', '.zip', '.o3c'];
+const ALLOWED_UPLOAD_EXTS = ['.stl', '.ply', '.obj', '.pdf', '.png', '.jpg', '.jpeg', '.webp', '.gif', '.zip', '.rar', '.7z', '.o3c'];
 
 function sanitizeFileName(name) {
     const cleaned = path.basename(String(name || 'file')).replace(/[^a-zA-Z0-9._-]/g, '_').replace(/\.\.+/g, '.');
@@ -269,6 +270,8 @@ function validateMagicBytesBuffer(head, ext) {
             (head[2] === 0x07 && head[3] === 0x08)
         );
     }
+    if (ext === '.rar') return head.subarray(0, 4).toString('latin1') === 'Rar!';
+    if (ext === '.7z') return head.subarray(0, 6).toString('hex') === '377abcaf271c';
     if (ext === '.png') {
         const sig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
         return bytesRead >= 8 && sig.every((b, idx) => head[idx] === b);
@@ -899,13 +902,17 @@ function canAccessCase(user, caseRow, action = 'view_all_cases') {
     if (!user || !caseRow || caseRow.is_archived) return false;
     const role = getUserRole(user);
     if (role === 'accounts' || role === 'none') return false;
+    if (role === 'qa' && Number(caseRow.qa_id || 0) !== Number(user.id) && !(isOnlyQc(user) && !caseRow.qa_id)) return false;
     return canUser(user, action, caseRow);
+}
+function isOnlyQc(user) {
+    return db.sqlite.prepare("SELECT COUNT(*) AS cnt FROM users WHERE role_slug = 'qa' AND status_value = 'active' AND id != ?").get(Number(user.id)).cnt === 0;
 }
 
 function canAccessClient(user, clientId) {
     if (!user) return false;
     const role = getUserRole(user);
-    if (['super-admin', 'admin', 'case-coordinator', 'planner', 'accounts'].includes(role)) return true;
+    if (['super-admin', 'admin', 'case-coordinator', 'planner', 'qa', 'post-processing', 'accounts'].includes(role)) return true;
     if (role === 'client' || role === 'sub-client') {
         return Number(user.client_id) === Number(clientId);
     }
@@ -1003,6 +1010,30 @@ function isPublicApiPath(reqPath) {
         reqPath.startsWith('/api/public/');
 }
 
+// Deleting is for the super admin, plus anyone the super admin has given the matching delete right on the Permissions page.
+// null = super admin only. Own drafts stay deletable by their clinic (the case route checks ownership).
+const DELETE_RIGHTS = [
+    [/^\/api\/cases\/[^/]+\/treatment-plans\//, 'delete_treatment_plans'],
+    [/^\/api\/cases\/[^/]+\/step-files\//, 'delete_step_files'],
+    [/^\/api\/cases\/[^/]+$/, 'delete_cases'],
+    [/^\/api\/clients\/[^/]+$/, 'delete_clients'],
+    [/^\/api\/sub-clients\//, 'delete_sub_clients'],
+    [/^\/api\/vendors\//, 'delete_vendors'],
+    [/^\/api\/bank-accounts\//, 'delete_bank_accounts'],
+    [/^\/api\/client-api-credentials\//, 'delete_api_credentials'],
+    [/^\/api\/(users|roles|invoices)\//, null]
+];
+const ADDRESS_LOCKED = 'Shipment addresses can only be changed by the super admin. Please contact VelourCare to update an address.';
+const mayChangeAddress = (user, perm) => Boolean(user?.is_super_admin) || (user?.permissions || []).includes(perm);
+// Who may do what is the super admin's call alone; otherwise an admin could hand themselves any right.
+const superOnly = (req, res, next) => req.user?.is_super_admin ? next() : res.status(403).json({ success: false, message: 'Forbidden: Only the super admin can change permissions.' });
+function mayDelete(user, reqPath) {
+    const hit = DELETE_RIGHTS.find(([re]) => re.test(reqPath));
+    if (!hit || user.is_super_admin) return true;
+    const perms = user.permissions || [];
+    return Boolean(hit[1]) && (perms.includes(hit[1]) || (hit[1] === 'delete_cases' && perms.includes('delete_draft_cases')));
+}
+
 // A clinic set to anything but active (banned, inactive, suspended) takes its doctors and branch users with it.
 function clinicIsBlocked(roleSlug, clientId) {
     if (!['client', 'sub-client'].includes(roleSlug) || !clientId) return false;
@@ -1014,6 +1045,13 @@ app.use((req, res, next) => {
     req.user = resolveAuthUser(req);
     if (req.path.startsWith('/api/') && !isPublicApiPath(req.path) && !req.user) {
         return res.status(401).json({ message: 'Unauthenticated.' });
+    }
+    // Planners open a case and send it to QC; the discussion, activity, plan and step-file sections are closed to them.
+    if (req.user && getUserRole(req.user) === 'planner' && /^\/api\/cases\/[^/]+\/(comments|activities|treatment-plans|step-files)(\/|$)/.test(req.path)) {
+        return res.status(403).json({ success: false, message: 'Forbidden: Planners can only open a case and mark it ready for QC.' });
+    }
+    if (req.method === 'DELETE' && req.user && !mayDelete(req.user, req.path)) {
+        return res.status(403).json({ success: false, message: 'Forbidden: Only the super admin can delete this.' });
     }
     next();
 });
@@ -1133,6 +1171,10 @@ function buildCaseScopeSql(user, { alias = '', applyMyCasesOnly = false } = {}) 
             clauses.push(`(${pfx}created_by = ? OR ${pfx}uploader_id = ? OR ${pfx}doctor_id = ?)`);
             params.push(uid, uid, uid);
         }
+    } else if (role === 'qa') {
+        const mine = `json_extract(${pfx}clinical_json, '$.qa_id')`;
+        clauses.push(isOnlyQc(user) ? `(${mine} = ? OR ${mine} IS NULL)` : `${mine} = ?`);
+        params.push(Number(user.id));
     } else if (role === 'vendor') {
         clauses.push(`(${pfx}status_value IN (${VENDOR_VISIBLE_STATUSES.map(v => `'${v}'`).join(', ')}) OR ${pfx}vendor_id = ?)`);
         params.push(Number(user.id));
@@ -1683,23 +1725,9 @@ function groupPermissions(list) {
 }
 
 app.get('/api/permissions/current-user', requireAuth, (req, res) => {
-    const role = getUserRole(req.user);
-    if (role === 'super-admin' || role === 'admin') {
-        return res.json({ data: groupPermissions(ALL_PERMS_META) });
-    }
-    const matrix = (hasOwn(PERMISSION_MATRIX, role) ? PERMISSION_MATRIX[role] : null) || PERMISSION_MATRIX['none'];
-    const roleDefaultAllowed = new Set();
-    if (matrix.view_all_cases !== 'N') roleDefaultAllowed.add('view_cases').add('view_case_activities').add('view_treatment_plans');
-    if (matrix.create_edit_case !== 'N') roleDefaultAllowed.add('create_cases');
-    if (matrix.approve_treatment_plan !== 'N') roleDefaultAllowed.add('edit_treatment_plans').add('view_treatment_plan_reviews');
-    if (matrix.view_invoices !== 'N') roleDefaultAllowed.add('view_invoices');
-    if (matrix.create_edit_invoices !== 'N') roleDefaultAllowed.add('create_invoices');
-    if (matrix.export_data !== 'N') roleDefaultAllowed.add('export_invoices');
-
-    const userPermsSet = new Set(Array.isArray(req.user.permissions) ? req.user.permissions : []);
-    const blockedForNonAdmin = new Set(['manage_users_permissions', 'manage_roles_permissions', 'manage_stripe_platform', 'delete_cases']);
-    const effective = ALL_PERMS_META.filter(p => roleDefaultAllowed.has(p.name) || (userPermsSet.has(p.name) && role !== 'none' && !blockedForNonAdmin.has(p.name)));
-    res.json({ data: groupPermissions(effective) });
+    // Exactly the rights the user holds, so what a page offers always matches what the server allows.
+    const held = new Set(req.user.is_super_admin ? ALL_PERMS_META.map(p => p.name) : (req.user.permissions || []));
+    res.json({ data: groupPermissions(ALL_PERMS_META.filter(p => held.has(p.name))) });
 });
 
 app.get('/api/permissions', requirePermission('manage_users_roles'), (req, res) => {
@@ -1731,7 +1759,7 @@ function guardSuperAdmin(req, res, next) {
     next();
 }
 
-app.post('/api/permissions/:id/role', requirePermission('manage_users_roles'), (req, res) => {
+app.post('/api/permissions/:id/role', requirePermission('manage_users_roles'), superOnly, (req, res) => {
     const roleId = parseInt(req.params.id, 10);
     const roleRow = db.sqlite.prepare('SELECT * FROM roles WHERE id = ?').get(roleId);
     if (!roleRow) return res.status(404).json({ message: 'Role not found' });
@@ -1749,7 +1777,7 @@ app.get('/api/permissions/:id/user', requirePermission('manage_users_roles'), (r
     res.json({ data: userPerms });
 });
 
-app.post('/api/permissions/:id/user', requirePermission('manage_users_roles'), guardSuperAdmin, (req, res) => {
+app.post('/api/permissions/:id/user', requirePermission('manage_users_roles'), superOnly, guardSuperAdmin, (req, res) => {
     const userId = parseInt(req.params.id, 10);
     const userRow = db.sqlite.prepare('SELECT * FROM users WHERE id = ?').get(userId);
     if (!userRow) return res.status(404).json({ message: 'User not found.' });
@@ -1758,7 +1786,8 @@ app.post('/api/permissions/:id/user', requirePermission('manage_users_roles'), g
             .map(pid => ALL_PERMS_META.find(p => p.id === pid || p.name === pid))
             .filter(Boolean)
             .map(p => p.name);
-        db.sqlite.prepare('UPDATE users SET permissions_json = ? WHERE id = ?').run(JSON.stringify(selected), userId);
+        const extra = { ...db.parseJson(userRow.extra_json, {}), perms_custom: true };
+        db.sqlite.prepare('UPDATE users SET permissions_json = ?, extra_json = ? WHERE id = ?').run(JSON.stringify(selected), JSON.stringify(extra), userId);
         db.insertAuditLog({ user: req.user, action: 'USER_PERMISSIONS_UPDATED', resourceType: 'user', resourceId: userId, details: `Updated permissions for user ${userId}`, ip: req.ip });
     }
     res.json({ success: true, message: 'User permissions updated successfully' });
@@ -1802,7 +1831,7 @@ app.get('/api/roles', requirePermission('manage_users_roles'), (req, res) => {
     res.json({ data, current_page: page, last_page: lastPage, per_page: perPage, total, from, to });
 });
 
-app.post('/api/roles', requirePermission('manage_users_roles'), (req, res) => {
+app.post('/api/roles', requirePermission('manage_users_roles'), superOnly, (req, res) => {
     const cleanName = scalarStr(req.body?.name, 120, '');
     if (cleanName === null || !cleanName.trim()) return res.status(400).json({ success: false, message: 'Valid role name string is required.' });
     const rawName = cleanName.trim();
@@ -1819,7 +1848,7 @@ app.post('/api/roles', requirePermission('manage_users_roles'), (req, res) => {
     }
 });
 
-app.put('/api/roles/:id', requirePermission('manage_users_roles'), (req, res) => {
+app.put('/api/roles/:id', requirePermission('manage_users_roles'), superOnly, (req, res) => {
     const roleId = parseInt(req.params.id, 10);
     const existing = db.sqlite.prepare('SELECT * FROM roles WHERE id = ?').get(roleId);
     if (!existing) return res.status(404).json({ message: 'Role not found' });
@@ -1843,7 +1872,7 @@ app.delete('/api/roles/:id', requirePermission('manage_users_roles'), (req, res)
 const USER_FILTER_OPTIONS = {
     roles: {
         'super-admin': 'Super Admin', 'admin': 'Admin', 'case-coordinator': 'Case Coordinator',
-        'planner': 'CAD Planner', 'client': 'Client / Doctor', 'sub-client': 'Sub Client', 'vendor': 'Vendor / Lab',
+        'planner': 'CAD Planner', 'qa': 'Quality Checker (QC)', 'post-processing': 'Post Processing', 'client': 'Client / Doctor', 'sub-client': 'Sub Client', 'vendor': 'Vendor / Lab',
         'accounts': 'Accounts'
     },
     genders: { male: 'Male', female: 'Female', other: 'Other' },
@@ -2232,8 +2261,9 @@ app.get('/api/dashboard/statistics', requireAuth, (req, res) => {
         const sumFils = db.sqlite.prepare("SELECT COALESCE(SUM(total_fils), 0) AS tot FROM invoices WHERE document_status != 'cancelled'").get().tot;
         revenueTotal = sumFils / 100;
     }
-    const clientCnt = isAdmin ? db.sqlite.prepare('SELECT COUNT(*) AS cnt FROM clients').get().cnt : 0;
-    const subClientCnt = isAdmin ? db.sqlite.prepare('SELECT COUNT(*) AS cnt FROM sub_clients').get().cnt : 0;
+    const isSuper = role === 'super-admin';
+    const clientCnt = isSuper ? db.sqlite.prepare('SELECT COUNT(*) AS cnt FROM clients').get().cnt : 0;
+    const subClientCnt = isSuper ? db.sqlite.prepare('SELECT COUNT(*) AS cnt FROM sub_clients').get().cnt : 0;
     const vendorCnt = isAdmin ? db.sqlite.prepare('SELECT COUNT(*) AS cnt FROM vendors').get().cnt : 0;
     const userCnt = isAdmin ? db.sqlite.prepare('SELECT COUNT(*) AS cnt FROM users').get().cnt : 0;
 
@@ -2255,8 +2285,8 @@ app.get('/api/dashboard/statistics', requireAuth, (req, res) => {
                 refinements: caseCounts.total_refinements,
                 retainers: caseCounts.total_retainers
             },
-            clients: isAdmin ? { total: clientCnt, active: clientCnt, inactive: 0, banned: 0 } : undefined,
-            sub_clients: isAdmin ? { total: subClientCnt, active: subClientCnt, inactive: 0, banned: 0 } : undefined,
+            clients: isSuper ? { total: clientCnt, active: clientCnt, inactive: 0, banned: 0 } : undefined,
+            sub_clients: isSuper ? { total: subClientCnt, active: subClientCnt, inactive: 0, banned: 0 } : undefined,
             vendors: isAdmin ? { total: vendorCnt, active: vendorCnt, inactive: 0, banned: 0 } : undefined,
             users: isAdmin ? { total: userCnt, active: userCnt, inactive: 0, banned: 0 } : undefined,
             revenue: canSeeRevenue ? { monthly: revenueTotal, currency: 'AED' } : undefined
@@ -2328,10 +2358,11 @@ function getCasesFilterOptionsPayload(user) {
         'start-manufacturing': 'Ready For Manufacturing',
         'steps-revision-requested': 'Steps Revision Requested'
     };
-    const changeableStatuses = ['super-admin', 'admin', 'planner', 'case-coordinator'].includes(role)
+    const changeableStatuses = ['super-admin', 'admin'].includes(role)
         ? CASE_STATUS_LABELS
-        : (role === 'vendor' ? VENDOR_CHANGEABLE_STATUSES
-            : (['client', 'sub-client'].includes(role) ? CLIENT_CHANGEABLE_STATUSES : {}));
+        : (ROLE_STATUSES[role] ? Object.fromEntries(ROLE_STATUSES[role].map(v => [v, CASE_STATUS_MAP[v]]))
+            : (role === 'vendor' ? VENDOR_CHANGEABLE_STATUSES
+                : (['client', 'sub-client'].includes(role) ? CLIENT_CHANGEABLE_STATUSES : {})));
 
     const planners = {};
     if (!['vendor', 'accounts', 'none'].includes(role)) {
@@ -2757,7 +2788,7 @@ app.get('/api/cases/:id', ...requireCaseAccess('view_all_cases'), (req, res) => 
     const vendorObj = {
         id: vendorRow?.id || 1,
         name: vendorRow?.name || 'VelourCare Precision Dental Lab LLC',
-        manufacturing_duration: '2 Days',
+        manufacturing_duration: MANUFACTURING_DURATION,
         delivery_duration: '4-6 Days'
     };
     const rawBatches = Array.isArray(c.shipment_batches) ? c.shipment_batches : [];
@@ -2858,7 +2889,7 @@ function notifyCase(req, caseId, category, title, { staffOnly = false } = {}) {
         if (!c) return;
         const plannerId = Number(db.parseJson(c.clinical_json, {}).planner_id || 0);
         const staff = plannerId ? [plannerId]
-            : db.sqlite.prepare("SELECT id FROM users WHERE role_slug IN ('planner', 'case-coordinator') AND status_value = 'active'").all().map(u => u.id);
+            : db.sqlite.prepare("SELECT id FROM users WHERE role_slug IN ('planner', 'case-coordinator', 'qa', 'post-processing') AND status_value = 'active'").all().map(u => u.id);
         const clinic = staffOnly ? [] : db.sqlite.prepare("SELECT id FROM users WHERE id IN (?, ?, ?) AND role_slug IN ('client', 'sub-client')").all(c.doctor_id, c.created_by, c.uploader_id).map(u => u.id);
         notifyUsers([...staff, ...clinic].filter(id => Number(id) !== Number(req.user.id)), category, title, `Case ${c.case_id} · ${c.patient_name}`, `/cases/${c.id}/view`);
     } catch (e) {
@@ -2880,7 +2911,7 @@ async function handleUpdateCase(req, res) {
     }
 
     // Same rule as PATCH /change-case-id: only admins and planners may rename a case.
-    const mayRename = ['super-admin', 'admin', 'planner'].includes(getUserRole(req.user));
+    const mayRename = ['super-admin', 'admin'].includes(getUserRole(req.user));
     const nextCaseId = (body.case_id && mayRename) ? sanitizeText(String(body.case_id).trim()) : found.case_id;
     if (nextCaseId !== found.case_id && db.sqlite.prepare('SELECT 1 FROM cases WHERE case_id = ? AND id != ?').get(nextCaseId, found.id)) {
         cleanupUploadedFiles(req);
@@ -2924,7 +2955,7 @@ app.post(['/api/cases/:id', '/api/cases/:id/edit'], ...requireCaseAccess('create
 app.delete('/api/cases/:id', ...requireCaseAccess('view_all_cases'), (req, res) => {
     const found = req.caseRow;
     const isOwnDraft = Boolean(found.isDraftCase) && canAccessCase(req.user, found, 'create_edit_case');
-    if (!isOwnDraft && !canUser(req.user, 'delete_anything', found)) {
+    if (!isOwnDraft && !(req.user.is_super_admin || (req.user.permissions || []).includes('delete_cases'))) {
         return res.status(403).json({ success: false, message: 'Forbidden: Only administrators can delete submitted cases.' });
     }
     db.sqlite.prepare('UPDATE cases SET is_archived = 1, archived_at = ?, archived_by = ? WHERE id = ?').run(new Date().toISOString(), req.user.id, found.id);
@@ -2933,6 +2964,7 @@ app.delete('/api/cases/:id', ...requireCaseAccess('view_all_cases'), (req, res) 
 });
 
 app.get('/api/cases/:id/activities', ...requireCaseAccess('view_all_cases'), (req, res) => {
+    if (['client', 'sub-client'].includes(getUserRole(req.user))) return res.status(403).json({ success: false, message: 'Forbidden.' });
     const logs = db.sqlite.prepare(`
         SELECT a.id, a.user_id, a.username, a.role, a.action, a.details, a.timestamp, u.full_name, u.name, u.profile_pic_url
         FROM audit_logs a
@@ -2995,6 +3027,20 @@ app.patch('/api/cases/:id/assign-planner', requirePermission('change_case_planne
     res.json({ success: true, message: 'CAD Planner assigned successfully', data: { planner: plannerObj } });
 });
 
+const activeQcUsers = () => db.sqlite.prepare("SELECT id, name, full_name FROM users WHERE role_slug = 'qa' AND status_value = 'active' ORDER BY id").all().map(u => ({ id: u.id, fullName: u.full_name || u.name }));
+// Empty (not 403) for users who cannot assign, so the case page stays free of failed requests.
+app.get('/api/qc-users', requireAuth, (req, res) => res.json({ data: canUser(req.user, 'change_case_planner') ? activeQcUsers() : [] }));
+app.patch('/api/cases/:id/assign-qa', requirePermission('change_case_planner'), loadCaseParam('id'), (req, res) => {
+    const qa = activeQcUsers().find(u => u.id === parseInt(req.body?.qa_id, 10));
+    if (!qa) return res.status(400).json({ success: false, message: 'A valid active QC user is required.', errors: { qa_id: ['A valid active QC user is required.'] } });
+    const raw = db.sqlite.prepare('SELECT clinical_json FROM cases WHERE id = ?').get(req.caseRow.id);
+    const clinical = { ...db.parseJson(raw?.clinical_json, {}), qa_id: qa.id, qa: { ...qa, full_name: qa.fullName, name: qa.fullName } };
+    db.sqlite.prepare('UPDATE cases SET clinical_json = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(clinical), formatClinicDateTime(), req.caseRow.id);
+    notifyUsers([qa.id], 'case_lifecycle', 'A case was assigned to you for QC', `Case ${req.caseRow.case_id}`, `/cases/${req.caseRow.id}/view`);
+    db.insertAuditLog({ user: req.user, action: 'ASSIGN_QC', resourceType: 'case', resourceId: req.caseRow.id, details: `Assigned QC ${qa.fullName}`, ip: req.ip });
+    res.json({ success: true, message: 'QC assigned successfully', data: { qa: clinical.qa } });
+});
+
 app.patch('/api/cases/:id/change-client', requirePermission('manage_users_roles'), loadCaseParam('id'), (req, res) => {
     const clientId = parseInt(req.body?.client_id, 10);
     const clientRow = db.sqlite.prepare('SELECT id, name FROM clients WHERE id = ?').get(clientId);
@@ -3006,7 +3052,7 @@ app.patch('/api/cases/:id/change-client', requirePermission('manage_users_roles'
 
 app.patch('/api/cases/:id/change-case-id', requireAuth, loadCaseParam('id'), (req, res) => {
     const role = getUserRole(req.user);
-    if (!['super-admin', 'admin', 'planner'].includes(role)) {
+    if (!['super-admin', 'admin'].includes(role)) {
         return res.status(403).json({ success: false, message: 'Forbidden: Only Admin or Planner can rename Case IDs.' });
     }
     const rawCaseId = scalarStr(req.body?.case_id, 64, '');
@@ -3054,21 +3100,43 @@ const CASE_STATUS_MAP = {
     'case-canceled': 'Case Canceled'
 };
 const ALLOWED_CASE_STATUSES = new Set(Object.keys(CASE_STATUS_MAP));
+// The only statuses these roles may set. Admins set any; coordinators set none.
+const ROLE_STATUSES = {
+    planner: ['check-plan-quality'],
+    qa: ['plan-needs-correction', 'plan-qa-cleared', 'start-manufacturing'],
+    'post-processing': ['treatment-plan-uploaded', 'plan-step-files-ready']
+};
+// Fine-grained rights (plans, step files) come from the user's permission list; admins always pass.
+const needPerm = perm => (req, res, next) => (['super-admin', 'admin'].includes(getUserRole(req.user)) || (req.user?.permissions || []).includes(perm))
+    ? next()
+    : res.status(403).json({ success: false, message: 'Forbidden: You do not have permission to perform this action.' });
+// Start or stop the delivery countdowns when a case reaches the matching status.
+function stampTimers(caseId, statusVal) {
+    const row = db.sqlite.prepare('SELECT clinical_json FROM cases WHERE id = ?').get(caseId);
+    const clinical = db.parseJson(row?.clinical_json, {});
+    const now = new Date().toISOString();
+    const plan = clinical.planningDuration, mfg = clinical.manufacturingDuration;
+    if (statusVal === 'treatment-plan-uploaded' && plan && !plan.completedAt) plan.completedAt = { iso_date: now };
+    else if (statusVal === 'in-manufacturing' && !mfg?.startedAt) clinical.manufacturingDuration = { deliveryTime: MANUFACTURING_DURATION, startedAt: now, isTimerPaused: false, lastHoldAt: null, completedAt: null };
+    else if (['ready-to-ship', 'ready-for-shipment', 'package-in-transit'].includes(statusVal) && mfg?.startedAt && !mfg.completedAt) mfg.completedAt = { iso_date: now };
+    else return;
+    db.sqlite.prepare('UPDATE cases SET clinical_json = ? WHERE id = ?').run(JSON.stringify(clinical), caseId);
+}
 const VENDOR_ALLOWED_STATUSES = new Set([
     'in-manufacturing', 'ready-to-ship', 'ready-for-shipment', 'package-in-transit', 'package-delivered', 'completed'
 ]);
 
 app.patch('/api/cases/:id/status', requireAuth, loadCaseParam('id'), (req, res) => {
     const role = getUserRole(req.user);
-    if (!['super-admin', 'admin', 'planner', 'case-coordinator', 'vendor'].includes(role) || !canAccessCase(req.user, req.caseRow, 'update_production_status')) {
+    if (!(['super-admin', 'admin', 'vendor'].includes(role) || ROLE_STATUSES[role]) || !canAccessCase(req.user, req.caseRow, 'view_all_cases')) {
         return res.status(403).json({ success: false, message: 'Forbidden: You cannot override case workflow status.' });
     }
     const val = sanitizeText(String(req.body?.status || '').trim().toLowerCase());
     if (!val || !ALLOWED_CASE_STATUSES.has(val)) {
         return res.status(400).json({ success: false, message: 'Valid case status value is required.' });
     }
-    if (['planner', 'case-coordinator'].includes(role) && ['plan-approved', 'treatment-plan-approved'].includes(val)) {
-        return res.status(403).json({ success: false, message: 'Forbidden: Only clinic doctors or administrators can approve treatment plans.' });
+    if (ROLE_STATUSES[role] && !ROLE_STATUSES[role].includes(val)) {
+        return res.status(403).json({ success: false, message: `Forbidden: Your role can only set: ${ROLE_STATUSES[role].map(v => CASE_STATUS_MAP[v]).join(', ')}.` });
     }
     if (role === 'vendor' && !VENDOR_ALLOWED_STATUSES.has(val)) {
         return res.status(403).json({ success: false, message: 'Forbidden: Vendors can only update manufacturing and delivery statuses.' });
@@ -3115,6 +3183,7 @@ app.patch('/api/cases/:id/status', requireAuth, loadCaseParam('id'), (req, res) 
         if (batch) Object.assign(batch, { package_tracking_id: trackingId, package_tracking_url: trackingUrl, tracking_number: trackingId, tracking_url: trackingUrl, status: statusObj });
         db.sqlite.prepare('UPDATE cases SET clinical_json = ?, shipment_batches_json = ? WHERE id = ?').run(JSON.stringify(clinical), JSON.stringify(Array.isArray(batches) ? batches : []), req.caseRow.id);
     }
+    stampTimers(req.caseRow.id, val);
     notifyCase(req, req.caseRow.id, 'case_lifecycle', `Status changed to ${CASE_STATUS_MAP[val] || val}`);
     db.insertAuditLog({ user: req.user, action: 'CASE_STATUS_CHANGED', resourceType: 'case', resourceId: req.caseRow.id, details: `Changed status to ${val}`, ip: req.ip });
     res.json({ success: true, message: 'Case status updated successfully' });
@@ -3235,7 +3304,8 @@ app.delete('/api/cases/:id/attachments/:attachmentId', ...requireCaseAccess('cre
     res.json({ success: true, message: 'Attachment deleted' });
 });
 
-app.patch('/api/cases/:id/shipment-address', ...requireCaseAccess('create_edit_case'), (req, res) => {
+app.patch('/api/cases/:id/shipment-address', ...requireCaseAccess('view_all_cases'), (req, res) => {
+    if (!mayChangeAddress(req.user, 'change_case_shipment_address')) return res.status(403).json({ success: false, message: ADDRESS_LOCKED });
     const row = db.sqlite.prepare('SELECT clinical_json FROM cases WHERE id = ?').get(req.caseRow.id);
     const clinical = db.parseJson(row?.clinical_json, {});
     const body = req.body || {};
@@ -3272,9 +3342,9 @@ app.get('/api/cases/:id/step-files', ...requireCaseAccess('view_all_cases'), (re
     res.json({ data: rows.map(db.mapStepFileRow) });
 });
 
-app.post('/api/cases/:id/step-files', ...requireCaseAccess('upload_scans_photos'), upload.single('zip_file'), async (req, res) => {
+app.post('/api/cases/:id/step-files', ...requireCaseAccess('view_all_cases'), needPerm('create_step_files'), upload.single('zip_file'), async (req, res) => {
     if (!req.file) {
-        return res.status(400).json({ success: false, message: "A valid zip/medical model file (.zip, .stl, .ply, .o3c) is required in the 'zip_file' field." });
+        return res.status(400).json({ success: false, message: "An archive or model file (.zip, .rar, .7z, .stl, .ply, .o3c) is required." });
     }
     if (!(await validateRequestFiles(req, res))) return;
     const nowStr = formatClinicDateTime();
@@ -3316,11 +3386,12 @@ async function updateStepFileHandler(req, res) {
     db.sqlite.prepare('UPDATE step_files SET v_tratransfer_link = ?, description = ?, disk_filename = ?, zip_file_url = ?, zip_file_name = ?, updated_at = ? WHERE id = ?')
         .run(link, desc, diskName, zipUrl, zipName, nowStr, fileId);
     const updated = db.mapStepFileRow(db.sqlite.prepare('SELECT * FROM step_files WHERE id = ?').get(fileId));
+    db.insertAuditLog({ user: req.user, action: 'UPDATE_STEP_FILE', resourceType: 'case', resourceId: req.caseRow.id, details: `Updated step file ${zipName || fileId}`, ip: req.ip });
     res.json({ success: true, message: 'Step file updated successfully', data: updated });
 }
 
-app.post('/api/cases/:caseId/step-files/:fileId', ...requireCaseAccess('create_edit_case', 'caseId'), upload.single('zip_file'), updateStepFileHandler);
-app.put('/api/cases/:caseId/step-files/:fileId', ...requireCaseAccess('create_edit_case', 'caseId'), upload.single('zip_file'), updateStepFileHandler);
+app.post('/api/cases/:caseId/step-files/:fileId', ...requireCaseAccess('view_all_cases', 'caseId'), needPerm('edit_step_files'), upload.single('zip_file'), updateStepFileHandler);
+app.put('/api/cases/:caseId/step-files/:fileId', ...requireCaseAccess('view_all_cases', 'caseId'), needPerm('edit_step_files'), upload.single('zip_file'), updateStepFileHandler);
 
 app.patch('/api/cases/:caseId/step-files/:fileId/status', ...requireCaseAccess('view_all_cases', 'caseId'), (req, res) => {
     const role = getUserRole(req.user);
@@ -3354,7 +3425,7 @@ app.patch('/api/cases/:caseId/step-files/:fileId/status', ...requireCaseAccess('
     res.json({ success: true, message: 'Step file status updated successfully', data: updated });
 });
 
-app.delete('/api/cases/:caseId/step-files/:fileId', ...requireCaseAccess('create_edit_case', 'caseId'), (req, res) => {
+app.delete('/api/cases/:caseId/step-files/:fileId', ...requireCaseAccess('view_all_cases', 'caseId'), needPerm('delete_step_files'), (req, res) => {
     const fileId = parseInt(req.params.fileId, 10);
     const row = db.sqlite.prepare('SELECT * FROM step_files WHERE id = ? AND case_id = ?').get(fileId, req.caseRow.id);
     if (!row) return res.status(404).json({ success: false, message: 'Step file not found.' });
@@ -3378,7 +3449,7 @@ app.delete('/api/cases/:caseId/step-files/:fileId', ...requireCaseAccess('create
 
 app.post('/api/cases/:id/shipment-batches/start-next', requireAuth, loadCaseParam('id'), (req, res) => {
     const role = getUserRole(req.user);
-    if (!['super-admin', 'admin', 'planner', 'case-coordinator', 'vendor'].includes(role) || !canAccessCase(req.user, req.caseRow, 'update_production_status')) {
+    if (!['super-admin', 'admin', 'vendor'].includes(role) || !canAccessCase(req.user, req.caseRow, 'update_production_status')) {
         return res.status(403).json({ success: false, message: 'Forbidden: Only production/admin staff can dispatch manufacturing batches.' });
     }
     const batches = Array.isArray(req.caseRow.shipment_batches) ? [...req.caseRow.shipment_batches] : [];
@@ -3409,6 +3480,7 @@ app.post('/api/cases/:id/shipment-batches/start-next', requireAuth, loadCasePara
     db.sqlite.prepare('UPDATE cases SET shipment_batches_json = ?, clinical_json = ?, status_value = ?, status_json = ?, updated_at = ? WHERE id = ?')
         .run(JSON.stringify(batches), JSON.stringify(clinical), 'in-manufacturing', JSON.stringify(statusObj), formatClinicDateTime(), req.caseRow.id);
 
+    stampTimers(req.caseRow.id, 'in-manufacturing');
     const updated = db.mapCaseRow(db.sqlite.prepare('SELECT * FROM cases WHERE id = ?').get(req.caseRow.id));
     db.insertAuditLog({ user: req.user, action: 'DISPATCH_BATCH', resourceType: 'case', resourceId: req.caseRow.id, details: `Started batch ${batchNumber}`, ip: req.ip });
     res.json({ success: true, message: 'Next aligner batch sent to manufacturing.', batch: newBatch, case: updated });
@@ -3601,7 +3673,63 @@ app.post('/api/notifications/send-test-email', requireAuth, async (req, res) => 
 // ==========================================
 // CHAT & NOTIFICATIONS (USER-SCOPED)
 // ==========================================
+// Who may chat with whom: a role-to-role table the super admin edits on the Messages page. A role with an empty row has no chat at all.
+// By default only the front office and clinics chat; planners, QC, post-processing, accounts and the lab have none.
+// Two clinic users can only ever chat inside their own clinic.
+const CHAT_ROLES = ['super-admin', 'admin', 'case-coordinator', 'planner', 'qa', 'post-processing', 'accounts', 'vendor', 'client', 'sub-client'];
+const CHAT_CLINIC_ROLES = ['client', 'sub-client'];
+const chatFrontOffice = ['super-admin', 'admin', 'case-coordinator'];
+const DEFAULT_CHAT_RULES = Object.fromEntries(CHAT_ROLES.map(r => [r,
+    chatFrontOffice.includes(r) || CHAT_CLINIC_ROLES.includes(r) ? [...chatFrontOffice, ...CHAT_CLINIC_ROLES] : []]));
+function chatRules() {
+    const row = db.sqlite.prepare("SELECT value_json FROM portal_settings WHERE key = 'chat_rules'").get();
+    return { ...DEFAULT_CHAT_RULES, ...db.parseJson(row?.value_json, {}) };
+}
+const chatAllowedRoles = user => chatRules()[getUserRole(user)] || [];
+const sqlList = arr => arr.map(v => `'${v}'`).join(',') || "''";
+const CHAT_ROLE_SQL = "(CASE WHEN is_super_admin = 1 THEN 'super-admin' ELSE role_slug END)";
+// One "?" placeholder: the caller's clinic id.
+function chatContactsSql(user) {
+    const allowed = chatAllowedRoles(user);
+    const sameClinicOnly = CHAT_CLINIC_ROLES.includes(getUserRole(user));
+    return `((${CHAT_ROLE_SQL} IN (${sqlList(allowed.filter(r => !CHAT_CLINIC_ROLES.includes(r)))}) AND ? IS NOT NULL) OR (role_slug IN (${sqlList(allowed.filter(r => CHAT_CLINIC_ROLES.includes(r)))})${sameClinicOnly ? ` AND client_id = ${Number(user.client_id) || 0}` : ''}))`;
+}
+const chatOff = (req, res) => chatAllowedRoles(req.user).length === 0 && Boolean(res.status(403).json({ success: false, message: 'Chat is not enabled for your account.' }));
+// Live state kept in memory: who was seen recently, who is typing to whom, and files uploaded but not yet sent.
+// shortcut: lost on restart (people show offline for up to 30s), move to storage only if that ever matters.
+const chatSeen = new Map(), chatTyping = new Map(), chatPendingFiles = new Map();
+const CHAT_ONLINE_MS = 45000, CHAT_TYPING_MS = 4000;
+
+app.get('/api/chat/access', requireAuth, (req, res) => {
+    chatSeen.set(Number(req.user.id), Date.now()); // the page calls this every 30s, which doubles as the "online" heartbeat
+    res.json({ data: { enabled: chatAllowedRoles(req.user).length > 0, can_manage: Boolean(req.user.is_super_admin), hide_discussion: getUserRole(req.user) === 'planner' } });
+});
+app.get('/api/chat/rules', requireAuth, superOnly, (req, res) => {
+    res.json({ data: { roles: Object.fromEntries(CHAT_ROLES.map(r => [r, ROLE_LABELS[r] || r])), rules: chatRules() } });
+});
+app.put('/api/chat/rules', requireAuth, superOnly, (req, res) => {
+    const input = req.body?.rules;
+    if (!input || typeof input !== 'object' || Array.isArray(input)) return res.status(400).json({ success: false, message: 'rules must be an object of role lists.' });
+    const clean = Object.fromEntries(CHAT_ROLES.map(r => [r, Array.isArray(input[r]) ? CHAT_ROLES.filter(x => input[r].includes(x)) : chatRules()[r]]));
+    db.sqlite.prepare("INSERT OR REPLACE INTO portal_settings (key, value_json) VALUES ('chat_rules', ?)").run(JSON.stringify(clean));
+    db.insertAuditLog({ user: req.user, action: 'CHAT_RULES_UPDATED', resourceType: 'settings', resourceId: null, details: 'Updated who may chat with whom', ip: req.ip });
+    res.json({ success: true, message: 'Chat permissions saved', data: { rules: clean } });
+});
+app.post('/api/chat/typing', requireAuth, (req, res) => {
+    if (chatOff(req, res)) return;
+    chatTyping.set(`${parseInt(req.body?.receiver_id, 10)}:${req.user.id}`, req.body?.typing ? Date.now() : 0);
+    res.json({ success: true });
+});
+// Step one of sending a file: store it and hand back the text to send as a normal message.
+app.post('/api/chat/attachments', requireAuth, upload.single('file'), async (req, res) => {
+    if (chatOff(req, res)) return cleanupUploadedFiles(req);
+    if (!req.file) return res.status(400).json({ success: false, message: 'A file is required.' });
+    if (!(await validateRequestFiles(req, res))) return;
+    chatPendingFiles.set(req.file.filename, Number(req.user.id));
+    res.json({ success: true, data: { text: `📎 ${sanitizeFileName(req.file.originalname)} /uploads/${req.file.filename}` } });
+});
 app.get('/api/chat', requireAuth, (req, res) => {
+    if (chatOff(req, res)) return;
     const { page, perPage, offset } = paginateParams(req.query, { defaultPerPage: 15, maxPerPage: 100 });
     const allMsgs = db.sqlite.prepare(`
         SELECT m.*, u.id AS peer_id, u.name AS peer_name, u.full_name AS peer_full_name, u.username AS peer_username, u.profile_pic_url AS peer_pic, u.role_slug AS peer_role
@@ -3624,7 +3752,7 @@ app.get('/api/chat', requireAuth, (req, res) => {
                 profile_pic_url: r.peer_pic,
                 role: roleObj(r.peer_role),
                 user: { id: r.peer_id, name: r.peer_name, fullName: r.peer_full_name || r.peer_name, username: r.peer_username, profile_pic_url: r.peer_pic, role_name: r.peer_role, role: roleObj(r.peer_role) },
-                last_message: r.message,
+                last_message: String(r.message || '').replace(/\s*\/uploads\/\S+/, ''),
                 last_message_time: { is_recent: false, human_readable: r.created_at, timestamp: r.created_at },
                 unread_count: (r.receiver_id === req.user.id && !r.is_read) ? 1 : 0
             });
@@ -3635,7 +3763,7 @@ app.get('/api/chat', requireAuth, (req, res) => {
     const allThreads = Array.from(threadMap.values());
     const pagedThreads = allThreads.slice(offset, offset + perPage);
 
-    const contacts = db.sqlite.prepare("SELECT id, name, full_name, username, email, role_slug, profile_pic_url FROM users WHERE id != ? AND status_value = 'active' AND (client_id = ? OR role_slug IN ('admin','super-admin','planner','vendor'))").all(req.user.id, req.user.client_id || 0).map(u => ({
+    const contacts = db.sqlite.prepare(`SELECT id, name, full_name, username, email, role_slug, profile_pic_url FROM users WHERE id != ? AND status_value = 'active' AND ${chatContactsSql(req.user)}`).all(req.user.id, req.user.client_id || 0).map(u => ({
         id: u.id,
         name: u.name,
         fullName: u.full_name || u.name,
@@ -3652,42 +3780,56 @@ app.get('/api/chat', requireAuth, (req, res) => {
     });
 });
 
+const chatMsg = r => ({
+    id: r.id, sender_id: r.sender_id, receiver_id: r.receiver_id, message: r.message, is_read: Boolean(r.is_read),
+    read_at: r.is_read ? r.created_at : null,
+    created_at: { human_readable: r.created_at, timestamp: r.created_at, is_recent: false }
+});
+// Messages that arrived after the given id. The page asks every few seconds while chat is open (see vc-portal-runtime.js).
+// shortcut: polling instead of a real socket; fine for a clinic-sized team, move to a Durable Object WebSocket if chat gets busy.
+app.get('/api/chat/poll', requireAuth, (req, res) => {
+    if (chatOff(req, res)) return;
+    const now = Date.now(), me = Number(req.user.id);
+    chatSeen.set(me, now);
+    const online = [...chatSeen].filter(([, t]) => now - t < CHAT_ONLINE_MS).map(([id]) => id);
+    const typing = [...chatTyping].filter(([k, t]) => k.startsWith(me + ':') && now - t < CHAT_TYPING_MS).map(([k]) => Number(k.split(':')[1]));
+    const after = parseInt(req.query.after, 10);
+    const lastId = db.sqlite.prepare('SELECT COALESCE(MAX(id), 0) AS id FROM chat_messages').get().id;
+    const data = Number.isFinite(after) && after >= 0
+        ? db.sqlite.prepare('SELECT * FROM chat_messages WHERE id > ? AND receiver_id = ? ORDER BY id ASC LIMIT 50').all(after, req.user.id).map(chatMsg)
+        : [];
+    res.json({ data, last_id: lastId, online, typing });
+});
 app.get('/api/chat/unread-counts', requireAuth, (req, res) => {
-    const unread = db.sqlite.prepare('SELECT COUNT(*) AS cnt FROM chat_messages WHERE receiver_id = ? AND is_read = 0').get(req.user.id).cnt;
+    const unread = chatAllowedRoles(req.user).length === 0 ? 0 : db.sqlite.prepare('SELECT COUNT(*) AS cnt FROM chat_messages WHERE receiver_id = ? AND is_read = 0').get(req.user.id).cnt;
     res.json({ unread_count: unread, data: { total: unread } });
 });
 
 app.get('/api/chat/:id', requireAuth, (req, res) => {
+    if (chatOff(req, res)) return;
     const peerId = parseInt(req.params.id, 10);
     const msgs = db.sqlite.prepare(`
         SELECT * FROM chat_messages
         WHERE (sender_id = ? AND receiver_id = ?) OR (sender_id = ? AND receiver_id = ?)
         ORDER BY id ASC
-    `).all(req.user.id, peerId, peerId, req.user.id).map(r => ({
-        id: r.id, sender_id: r.sender_id, receiver_id: r.receiver_id,
-        message: r.message, created_at: r.created_at, is_read: Boolean(r.is_read)
-    }));
+    `).all(req.user.id, peerId, peerId, req.user.id).map(chatMsg);
     res.json({ data: msgs });
 });
 
 app.post('/api/chat', requireAuth, (req, res) => {
-    const role = getUserRole(req.user);
-    if (role === 'none') return res.status(403).json({ success: false, message: 'Forbidden.' });
+    if (chatOff(req, res)) return;
     const receiverId = parseInt(req.body?.receiver_id, 10);
     const rawMsg = scalarStr(req.body?.message, 10000, '');
     if (rawMsg === null) return res.status(400).json({ success: false, message: 'message must be a string <= 10000 chars.' });
-    const message = sanitizeText(rawMsg.trim());
+    // A file link only survives if this sender has just uploaded that file through chat; otherwise a typed link could unlock someone else's file.
+    const message = sanitizeText(rawMsg.trim()).replace(/\/uploads\/(\S+)/g, (link, name) => chatPendingFiles.get(name) === Number(req.user.id) && chatPendingFiles.delete(name) ? link : '[file]');
     if (!receiverId || !message) {
         return res.status(400).json({ success: false, message: 'receiver_id and message are required.' });
     }
-    const target = db.sqlite.prepare("SELECT id, client_id, role_slug FROM users WHERE id = ? AND status_value = 'active'").get(receiverId);
-    if (!target) return res.status(404).json({ success: false, message: 'Recipient not found.' });
-    if (['client', 'sub-client'].includes(role)) {
-        const sameClinic = Number(target.client_id) === Number(req.user.client_id);
-        const staffAllowed = ['admin', 'super-admin', 'planner', 'vendor'].includes(target.role_slug);
-        if (!sameClinic && !staffAllowed) {
-            return res.status(403).json({ success: false, message: 'Forbidden: Cannot message users outside your clinic or care team.' });
-        }
+    const target = db.sqlite.prepare(`SELECT id FROM users WHERE id = ? AND id != ? AND status_value = 'active' AND ${chatContactsSql(req.user)}`).get(receiverId, 0, req.user.client_id || 0);
+    if (!target) {
+        const exists = db.sqlite.prepare("SELECT 1 FROM users WHERE id = ? AND status_value = 'active'").get(receiverId);
+        return res.status(exists ? 403 : 404).json({ success: false, message: exists ? 'Forbidden: You cannot message this person.' : 'Recipient not found.' });
     }
     const nowStr = formatClinicDateTime();
     if (receiverId === Number(req.user.id)) return res.status(422).json({ success: false, message: 'You cannot message yourself.' });
@@ -3695,7 +3837,7 @@ app.post('/api/chat', requireAuth, (req, res) => {
     notifyUsers([receiverId], 'chat', `New message from ${req.user.name}`, String(message).replace(/<[^>]*>/g, '').slice(0, 120), '/messages');
     res.json({
         success: true,
-        data: { id: Number(ins.lastInsertRowid), sender_id: req.user.id, receiver_id: receiverId, message, created_at: nowStr, is_read: false }
+        data: chatMsg({ id: Number(ins.lastInsertRowid), sender_id: req.user.id, receiver_id: receiverId, message, created_at: nowStr, is_read: 0 })
     });
 });
 
@@ -3762,7 +3904,7 @@ app.get('/api/cases/:id/treatment-plans', ...requireCaseAccess('view_all_cases')
     res.json({ data: plans });
 });
 
-app.post('/api/cases/:id/treatment-plans', ...requireCaseAccess('create_edit_case'), upload.any(), async (req, res) => {
+app.post('/api/cases/:id/treatment-plans', ...requireCaseAccess('view_all_cases'), needPerm('create_treatment_plans'), upload.any(), async (req, res) => {
     if (!(await validateRequestFiles(req, res))) return;
     const body = req.body || {};
     const title = sanitizeText(String(body.title || `Plan - Case ${req.caseRow.case_id}`).trim()) || `Plan - Case ${req.caseRow.case_id}`;
@@ -3779,8 +3921,9 @@ app.post('/api/cases/:id/treatment-plans', ...requireCaseAccess('create_edit_cas
         VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', 'null', ?)
     `).run(req.caseRow.id, title, upper, lower, statusVal, JSON.stringify(statusObj), byField('ipr_chart_file'), byField('container_file'), byField('zip_file'), simLink, desc, formatClinicDateTime());
     const created = formatPlanForApi(req, db.sqlite.prepare('SELECT * FROM treatment_plans WHERE id = ?').get(Number(ins.lastInsertRowid)));
+    stampTimers(req.caseRow.id, 'treatment-plan-uploaded');
     notifyCase(req, req.caseRow.id, 'case_lifecycle', 'A treatment plan is ready for review');
-    db.insertAuditLog({ user: req.user, action: 'CREATE_TREATMENT_PLAN', resourceType: 'case', resourceId: req.caseRow.id, details: `Created treatment plan ${created.id}`, ip: req.ip });
+    db.insertAuditLog({ user: req.user, action: 'CREATE_TREATMENT_PLAN', resourceType: 'case', resourceId: req.caseRow.id, details: `Uploaded treatment plan "${title}"`, ip: req.ip });
     res.status(201).json({ success: true, message: 'Treatment plan created successfully', data: created });
 });
 
@@ -3805,19 +3948,21 @@ async function updateTreatmentPlanHandler(req, res) {
         WHERE id = ?
     `).run(title, upper, lower, simLink, desc, byField('ipr_chart_file', row.ipr_chart_file_url), byField('container_file', row.container_file_url), byField('zip_file', row.zip_file_url), planId);
     const updated = formatPlanForApi(req, db.sqlite.prepare('SELECT * FROM treatment_plans WHERE id = ?').get(planId));
+    db.insertAuditLog({ user: req.user, action: 'UPDATE_TREATMENT_PLAN', resourceType: 'case', resourceId: req.caseRow.id, details: `Updated treatment plan "${title}"`, ip: req.ip });
     res.json({ success: true, message: 'Treatment plan updated successfully', data: updated });
 }
 
-app.post('/api/cases/:caseId/treatment-plans/:planId', ...requireCaseAccess('create_edit_case', 'caseId'), upload.any(), updateTreatmentPlanHandler);
-app.put('/api/cases/:caseId/treatment-plans/:planId', ...requireCaseAccess('create_edit_case', 'caseId'), upload.any(), updateTreatmentPlanHandler);
-app.patch('/api/cases/:caseId/treatment-plans/:planId', ...requireCaseAccess('create_edit_case', 'caseId'), upload.any(), updateTreatmentPlanHandler);
+app.post('/api/cases/:caseId/treatment-plans/:planId', ...requireCaseAccess('view_all_cases', 'caseId'), needPerm('edit_treatment_plans'), upload.any(), updateTreatmentPlanHandler);
+app.put('/api/cases/:caseId/treatment-plans/:planId', ...requireCaseAccess('view_all_cases', 'caseId'), needPerm('edit_treatment_plans'), upload.any(), updateTreatmentPlanHandler);
+app.patch('/api/cases/:caseId/treatment-plans/:planId', ...requireCaseAccess('view_all_cases', 'caseId'), needPerm('edit_treatment_plans'), upload.any(), updateTreatmentPlanHandler);
 
-app.delete('/api/cases/:caseId/treatment-plans/:planId', ...requireCaseAccess('create_edit_case', 'caseId'), (req, res) => {
+app.delete('/api/cases/:caseId/treatment-plans/:planId', ...requireCaseAccess('view_all_cases', 'caseId'), needPerm('delete_treatment_plans'), (req, res) => {
     const planId = parseInt(req.params.planId, 10);
     const row = db.sqlite.prepare('SELECT * FROM treatment_plans WHERE id = ? AND case_id = ?').get(planId, req.caseRow.id);
     if (!row) return res.status(404).json({ success: false, message: 'Treatment plan not found.' });
     if (row.status_value === 'approved') return res.status(409).json({ success: false, message: 'Approved treatment plans cannot be deleted.' });
     db.sqlite.prepare('DELETE FROM treatment_plans WHERE id = ?').run(planId);
+    db.insertAuditLog({ user: req.user, action: 'DELETE_TREATMENT_PLAN', resourceType: 'case', resourceId: req.caseRow.id, details: `Deleted treatment plan ${req.params.planId}`, ip: req.ip });
     res.json({ success: true, message: 'Treatment plan deleted successfully' });
 });
 
@@ -3857,7 +4002,7 @@ function sanitizePlanDocument(docData) {
     return docData;
 }
 
-app.put('/api/cases/:caseId/treatment-plans/:planId/document', ...requireCaseAccess('create_edit_case', 'caseId'), (req, res) => {
+app.put('/api/cases/:caseId/treatment-plans/:planId/document', ...requireCaseAccess('view_all_cases', 'caseId'), needPerm('edit_treatment_plans'), (req, res) => {
     const planId = parseInt(req.params.planId, 10);
     const planRow = db.sqlite.prepare('SELECT * FROM treatment_plans WHERE id = ? AND case_id = ?').get(planId, req.caseRow.id);
     if (!planRow) return res.status(404).json({ message: 'Treatment plan not found.' });
@@ -3880,7 +4025,7 @@ app.put('/api/cases/:caseId/treatment-plans/:planId/document', ...requireCaseAcc
     });
 });
 
-app.post('/api/cases/:caseId/treatment-plans/:planId/document/import-zip', ...requireCaseAccess('create_edit_case', 'caseId'), upload.single('ipr_chart_zip'), async (req, res) => {
+app.post('/api/cases/:caseId/treatment-plans/:planId/document/import-zip', ...requireCaseAccess('view_all_cases', 'caseId'), needPerm('edit_treatment_plans'), upload.single('ipr_chart_zip'), async (req, res) => {
     if (!req.file) return res.status(400).json({ success: false, message: 'ZIP file is required.' });
     if (!(await validateRequestFiles(req, res))) return;
     const planId = parseInt(req.params.planId, 10);
@@ -3894,7 +4039,7 @@ app.post('/api/cases/:caseId/treatment-plans/:planId/document/import-zip', ...re
     res.json({ success: true, message: 'IPR archive imported successfully', data: { plan_document_data: db.parseJson(planRow.plan_document_json, {}), ipr_chart_file_url: planRow.ipr_chart_file_url, zip_file_url: zipUrl } });
 });
 
-app.post('/api/cases/:caseId/treatment-plans/:planId/document', ...requireCaseAccess('create_edit_case', 'caseId'), upload.any(), async (req, res) => {
+app.post('/api/cases/:caseId/treatment-plans/:planId/document', ...requireCaseAccess('view_all_cases', 'caseId'), needPerm('edit_treatment_plans'), upload.any(), async (req, res) => {
     if (!(await validateRequestFiles(req, res))) return;
     const planId = parseInt(req.params.planId, 10);
     const planRow = db.sqlite.prepare('SELECT * FROM treatment_plans WHERE id = ? AND case_id = ?').get(planId, req.caseRow.id);
@@ -4099,7 +4244,7 @@ app.post('/api/cases/:caseId/treatment-plans/:planId/review', ...requireCaseAcce
 // ==========================================
 app.get('/api/clients', requireAuth, (req, res) => {
     const role = getUserRole(req.user);
-    if (role === 'vendor' || role === 'none') {
+    if (['vendor', 'none', 'planner', 'qa', 'post-processing'].includes(role)) {
         return res.status(403).json({ success: false, message: 'Forbidden.' });
     }
     const { page, perPage, offset } = paginateParams(req.query);
@@ -4214,7 +4359,7 @@ app.post('/api/clients', requirePermission('manage_users_roles'), upload.any(), 
 
     if (body.username && isStrongPassword(body.password)) {
         const { hash, salt } = await hashPasswordAsync(body.password);
-        const perms = ['view_cases', 'create_cases', 'view_case_activities', 'view_treatment_plans', 'edit_treatment_plans', 'view_invoices'];
+        const perms = ROLE_DEFAULT_PERMS.client;
         db.sqlite.prepare(`
             INSERT INTO users (name, full_name, first_name, last_name, username, email, phone, role_slug, gender, is_super_admin, client_id, see_only_own_uploads, status_value, status_json, profile_pic_url, password_hash, password_salt, permissions_json, integrations_json, extra_json, created_at)
             VALUES (?, ?, ?, 'Doctor', ?, ?, ?, 'client', 'male', 0, ?, 0, 'active', ?, '/assets/velourcare-square.png', ?, ?, ?, '{}', '{}', ?)
@@ -4313,6 +4458,7 @@ app.delete('/api/clients/:id', requirePermission('manage_users_roles'), (req, re
 function changeClientAddresses(req, res, message, change) {
     const clientId = parseInt(req.params.id, 10);
     if (!canEditClient(req.user, clientId)) return res.status(403).json({ success: false, message: 'Forbidden.' });
+    if (!mayChangeAddress(req.user, 'change_shipment_address')) return res.status(403).json({ success: false, message: ADDRESS_LOCKED });
     const row = db.sqlite.prepare('SELECT addresses_json, phone FROM clients WHERE id = ?').get(clientId);
     if (!row) return res.status(404).json({ success: false, message: 'Client not found' });
     const parsed = db.parseJson(row.addresses_json, []);
@@ -4398,6 +4544,7 @@ function sanitizeClientExtra(v, depth = 0) {
 const updateClientSectionHandler = (req, res) => {
     const clientId = parseInt(req.params.id, 10);
     if (!canEditClient(req.user, clientId)) return res.status(403).json({ success: false, message: 'Forbidden.' });
+    if (req.path.includes('privacy-restrictions') && !req.user.is_super_admin) return res.status(403).json({ success: false, message: 'Forbidden: Only the super admin can change clinic permissions.' });
     const existing = db.sqlite.prepare('SELECT * FROM clients WHERE id = ?').get(clientId);
     if (!existing) return res.status(404).json({ success: false, message: 'Client not found' });
     const body = req.body || {};
@@ -4475,6 +4622,7 @@ app.patch('/api/clients/:id/update-status', requirePermission('manage_users_role
 });
 
 app.patch('/api/clients/:id/toggle-sub-client-feature', requirePermission('manage_users_roles'), (req, res) => {
+    if (!req.user.is_super_admin) return res.status(403).json({ success: false, message: 'Forbidden: Only the super admin can change clinic permissions.' });
     const clientId = parseInt(req.params.id, 10);
     const row = db.sqlite.prepare('SELECT is_sub_clients_allowed FROM clients WHERE id = ?').get(clientId);
     if (!row) return res.status(404).json({ success: false, message: 'Client not found' });
@@ -4661,7 +4809,7 @@ app.patch('/api/sub-clients/:id/update-status', requirePermission('manage_users_
 // ==========================================
 app.get('/api/invoices', requireAuth, (req, res) => {
     const role = getUserRole(req.user);
-    if (['planner', 'case-coordinator', 'vendor', 'sub-client', 'none'].includes(role)) {
+    if (['planner', 'qa', 'post-processing', 'case-coordinator', 'vendor', 'sub-client', 'none'].includes(role)) {
         return res.status(403).json({ success: false, message: 'Forbidden: You do not have permission to view financial invoices.' });
     }
     const { page, perPage, offset } = paginateParams(req.query);
@@ -4708,7 +4856,7 @@ app.get('/api/invoices', requireAuth, (req, res) => {
 
 app.get(['/api/invoices/filter-options', '/api/invoices/as-filter-options'], requireAuth, (req, res) => {
     const role = getUserRole(req.user);
-    if (['planner', 'case-coordinator', 'vendor', 'sub-client', 'none'].includes(role)) {
+    if (['planner', 'qa', 'post-processing', 'case-coordinator', 'vendor', 'sub-client', 'none'].includes(role)) {
         return res.status(403).json({ success: false, message: 'Forbidden.' });
     }
     const clients = role === 'client'
@@ -4754,7 +4902,7 @@ app.get(['/api/invoices/export', '/api/invoices/export-csv'], requireAuth, (req,
 
 app.get('/api/invoices/:id', requireAuth, (req, res) => {
     const role = getUserRole(req.user);
-    if (['planner', 'case-coordinator', 'vendor', 'sub-client', 'none'].includes(role)) {
+    if (['planner', 'qa', 'post-processing', 'case-coordinator', 'vendor', 'sub-client', 'none'].includes(role)) {
         return res.status(403).json({ success: false, message: 'Forbidden: You do not have permission to view financial invoices.' });
     }
     const invRow = db.sqlite.prepare('SELECT * FROM invoices WHERE id = ?').get(parseInt(req.params.id, 10));
@@ -5793,6 +5941,7 @@ app.get(['/uploads/:filename', '/storage/uploads/:filename'], (req, res) => {
         } else {
             const avatarRow = db.sqlite.prepare('SELECT id FROM users WHERE profile_pic_url = ?').get(`/uploads/${safeName}`);
             if (avatarRow) nonCaseAuthorized = true;
+            else if (db.sqlite.prepare('SELECT 1 FROM chat_messages WHERE (sender_id = ? OR receiver_id = ?) AND instr(message, ?) > 0').get(req.user.id, req.user.id, `/uploads/${safeName}`)) nonCaseAuthorized = true;
         }
         if (!nonCaseAuthorized) {
             // Never serve unlinked files from runtime uploads/

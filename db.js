@@ -120,14 +120,40 @@ const ALL_PERMISSION_NAMES = [
 
 const ROLE_DEFAULT_PERMS = {
     'super-admin': ALL_PERMISSION_NAMES,
-    'admin': ALL_PERMISSION_NAMES.filter(p => p !== 'manage_stripe_platform'),
-    'case-coordinator': ['view_clients', 'view_sub_clients', 'view_cases', 'create_cases', 'update_cases_details', 'change_case_status', 'change_case_planner', 'can_comment_to_client', 'poke_case_members', 'view_case_activities', 'view_treatment_plans', 'edit_treatment_plans'],
-    'planner': ['view_clients', 'view_vendors', 'view_cases', 'update_cases_details', 'change_case_status', 'change_case_planner', 'change_shipment_address', 'can_comment_to_client', 'poke_case_members', 'view_case_activities', 'view_treatment_plans', 'create_treatment_plans', 'edit_treatment_plans', 'delete_treatment_plans', 'view_treatment_plan_reviews', 'view_step_files', 'create_step_files', 'edit_step_files', 'delete_step_files', 'update_step_file_status', 'view_manufacturing', 'view_manufacturing_comments'],
-    'client': ['view_clients', 'view_sub_clients', 'can_have_sub_clients', 'view_cases', 'create_cases', 'update_cases_details', 'update_patient_details', 'change_case_shipment_address', 'change_shipment_address', 'delete_draft_cases', 'view_case_activities', 'view_treatment_plans', 'evaluate_treatment_plans', 'view_step_files', 'update_step_file_status', 'view_manufacturing', 'view_manufacturing_comments', 'view_invoices', 'pay_invoices'],
-    'sub-client': ['view_cases', 'create_cases', 'update_cases_details', 'update_patient_details', 'delete_draft_cases', 'view_case_activities', 'view_treatment_plans', 'evaluate_treatment_plans', 'view_step_files', 'update_step_file_status'],
+    // The Clients page (and so the number of clinics) is for the super admin only.
+    // Shipping addresses are changed by the super admin (or whoever the super admin grants it to).
+    'admin': ALL_PERMISSION_NAMES.filter(p => p !== 'manage_stripe_platform' && p !== 'view_clients' && !p.startsWith('delete_') && !p.includes('shipment_address')),
+    // Coordinators create cases and assign them; they do not move statuses or delete.
+    'case-coordinator': ['view_cases', 'create_cases', 'update_cases_details', 'change_case_planner', 'can_comment_to_client', 'poke_case_members', 'view_case_activities', 'view_treatment_plans'],
+    // Planners open a case and hand it to QC. Nothing else.
+    'planner': ['view_cases', 'change_case_status'],
+    'qa': ['view_cases', 'change_case_status', 'can_comment_to_client', 'poke_case_members', 'view_case_activities', 'view_treatment_plans', 'view_treatment_plan_reviews', 'view_step_files', 'view_manufacturing', 'view_manufacturing_comments'],
+    'post-processing': ['view_cases', 'change_case_status', 'can_comment_to_client', 'poke_case_members', 'view_case_activities', 'view_treatment_plans', 'create_treatment_plans', 'edit_treatment_plans', 'view_treatment_plan_reviews', 'view_step_files', 'create_step_files', 'edit_step_files'],
+    'client': ['view_clients', 'view_sub_clients', 'can_have_sub_clients', 'view_cases', 'create_cases', 'update_cases_details', 'update_patient_details', 'delete_draft_cases', 'view_treatment_plans', 'evaluate_treatment_plans', 'view_step_files', 'update_step_file_status', 'view_manufacturing', 'view_manufacturing_comments', 'view_invoices', 'pay_invoices'],
+    'sub-client': ['view_cases', 'create_cases', 'update_cases_details', 'update_patient_details', 'delete_draft_cases', 'view_treatment_plans', 'evaluate_treatment_plans', 'view_step_files', 'update_step_file_status'],
     'vendor': ['view_vendors', 'view_cases', 'view_step_files', 'view_manufacturing', 'change_manufacturing_status', 'view_manufacturing_comments'],
-    'accounts': ['view_invoices', 'create_invoices', 'generate_invoices', 'generate_sub_client_invoices', 'export_invoices', 'view_bank_accounts', 'create_bank_accounts', 'edit_bank_accounts', 'delete_bank_accounts', 'mark_invoices_paid', 'issue_invoices', 'cancel_invoices']
+    'accounts': ['view_invoices', 'create_invoices', 'generate_invoices', 'generate_sub_client_invoices', 'export_invoices', 'view_bank_accounts', 'create_bank_accounts', 'edit_bank_accounts', 'mark_invoices_paid', 'issue_invoices', 'cancel_invoices']
 };
+
+// "4 hrs", "36h SLA", "2 Days" -> the moment that many hours after start, as ISO. Null when either part is unusable.
+// The portal's countdown does not count Sundays, so neither does this.
+// shortcut: clinic time is fixed at UTC+4 (Dubai, no daylight saving), change CLINIC_OFFSET_MS if the clinic time zone changes.
+const CLINIC_OFFSET_MS = 4 * 3600e3;
+function slaDeadline(start, deliveryTime) {
+    const m = /(\d+(?:\.\d+)?)\s*(h|d)/i.exec(String(deliveryTime || ''));
+    const raw = String(start || '');
+    let t = Date.parse(/T/.test(raw) ? raw : raw.replace(' ', 'T') + ':00+04:00');
+    if (!m || Number.isNaN(t)) return null;
+    let left = Number(m[1]) * (m[2].toLowerCase() === 'd' ? 24 : 1) * 3600e3;
+    while (left > 0) {
+        const local = new Date(t + CLINIC_OFFSET_MS);
+        const untilMidnight = 86400e3 - (local.getTime() % 86400e3);
+        const step = local.getUTCDay() === 0 ? 0 : Math.min(left, untilMidnight);
+        t += step || untilMidnight;
+        left -= step;
+    }
+    return new Date(t).toISOString();
+}
 
 const PERMISSION_MATRIX = {
     'super-admin': {
@@ -143,7 +169,7 @@ const PERMISSION_MATRIX = {
         export_data: 'Y', manage_users_roles: 'Y', view_audit_log: 'Y'
     },
     'planner': {
-        view_all_cases: 'Y', create_edit_case: 'Y', upload_scans_photos: 'Y',
+        view_all_cases: 'Y', create_edit_case: 'N', upload_scans_photos: 'N',
         approve_treatment_plan: 'N', view_production_queue: 'Y', update_production_status: 'N',
         view_invoices: 'N', create_edit_invoices: 'N', delete_anything: 'N',
         export_data: 'N', manage_users_roles: 'N', view_audit_log: 'N'
@@ -166,9 +192,21 @@ const PERMISSION_MATRIX = {
         view_invoices: 'Own', create_edit_invoices: 'N', delete_anything: 'N',
         export_data: 'N', manage_users_roles: 'N', view_audit_log: 'N'
     },
+    'qa': {
+        view_all_cases: 'Y', create_edit_case: 'N', upload_scans_photos: 'N',
+        approve_treatment_plan: 'N', view_production_queue: 'Y', update_production_status: 'N',
+        view_invoices: 'N', create_edit_invoices: 'N', delete_anything: 'N',
+        export_data: 'N', manage_users_roles: 'N', view_audit_log: 'N'
+    },
+    'post-processing': {
+        view_all_cases: 'Y', create_edit_case: 'N', upload_scans_photos: 'N',
+        approve_treatment_plan: 'N', view_production_queue: 'Y', update_production_status: 'N',
+        view_invoices: 'N', create_edit_invoices: 'N', delete_anything: 'N',
+        export_data: 'N', manage_users_roles: 'N', view_audit_log: 'N'
+    },
     'case-coordinator': {
         view_all_cases: 'Y', create_edit_case: 'Y', upload_scans_photos: 'Y',
-        approve_treatment_plan: 'N', view_production_queue: 'Y', update_production_status: 'Y',
+        approve_treatment_plan: 'N', view_production_queue: 'Y', update_production_status: 'N',
         view_invoices: 'N', create_edit_invoices: 'N', delete_anything: 'N',
         export_data: 'N', manage_users_roles: 'N', view_audit_log: 'N'
     },
@@ -710,7 +748,9 @@ function createDatabase(customPath = null, options = {}) {
         const roleDefaults = roleRow
             ? parseJson(roleRow.permissions_json, ROLE_DEFAULT_PERMS[r.role_slug] || [])
             : (ROLE_DEFAULT_PERMS[r.role_slug] || []);
-        const permissions = Array.from(new Set([...(Array.isArray(storedPerms) ? storedPerms : []), ...(Array.isArray(roleDefaults) ? roleDefaults : [])]));
+        const permissions = extra.perms_custom && Array.isArray(storedPerms)
+            ? storedPerms
+            : Array.from(new Set([...(Array.isArray(storedPerms) ? storedPerms : []), ...(Array.isArray(roleDefaults) ? roleDefaults : [])]));
         const RESTRICTED_ASSOC_PERMS = new Set(['view_clients', 'view_sub_clients', 'create_sub_clients', 'edit_sub_clients', 'delete_sub_clients', 'change_sub_clients_status', 'can_have_sub_clients', 'pay_invoices']);
         const effectivePermissions = Boolean(r.see_only_own_uploads)
             ? permissions.filter(p => !RESTRICTED_ASSOC_PERMS.has(p))
@@ -761,6 +801,14 @@ function createDatabase(customPath = null, options = {}) {
         const r = plain(row);
         const status = parseJson(r.status_json, { value: r.status_value, label: r.status_value, color: 'primary' });
         const clinical = parseJson(r.clinical_json, {});
+        // A countdown runs only while its stage is open; a stage that closed without a recorded finish time shows no timer.
+        const openStages = { planningDuration: ['newly-created', 'awaiting-doc-input', 'clinical-review', 'in-planning', 'check-plan-quality', 'plan-needs-correction', 'plan-qa-cleared', 'in-modification', 'needs-revision'], manufacturingDuration: ['start-manufacturing', 'in-manufacturing'] };
+        for (const [key, start] of [['planningDuration', r.created_at], ['manufacturingDuration', clinical.manufacturingDuration?.startedAt]]) {
+            const live = clinical[key]?.completedAt || openStages[key].includes(status.value);
+            const deadline = live && slaDeadline(start, clinical[key]?.deliveryTime);
+            if (deadline) clinical[key] = { isTimerPaused: false, lastHoldAt: null, completedAt: null, ...clinical[key], deadline: { iso_date: deadline } };
+            else if (clinical[key]) clinical[key] = { ...clinical[key], deadline: null };
+        }
         const batches = parseJson(r.shipment_batches_json, []);
         const rawPlannerId = Number(clinical.planner_id || (clinical.planner && clinical.planner.id) || 0);
         let resolvedPlanner = null;
@@ -1542,6 +1590,59 @@ function createDatabase(customPath = null, options = {}) {
                 sqlite.prepare('UPDATE users SET permissions_json = ? WHERE id = ?').run(JSON.stringify(cleaned), uRow.id);
             }
             sqlite.prepare("INSERT OR REPLACE INTO portal_settings (key, value_json) VALUES ('r2_perms_v5', '\"1\"')").run();
+        });
+    }
+
+    if (!sqlite.prepare("SELECT value_json FROM portal_settings WHERE key = 'r3_roles_v1'").get()) {
+        runTransaction(() => {
+            const removed = {
+                'admin': ['view_clients'],
+                'case-coordinator': ['view_clients', 'view_sub_clients', 'change_case_status', 'edit_treatment_plans', 'update_production_status'],
+                'planner': ['view_clients', 'create_treatment_plans', 'edit_treatment_plans', 'delete_treatment_plans', 'create_step_files', 'edit_step_files', 'delete_step_files', 'update_step_file_status'],
+                'client': ['view_case_activities'],
+                'sub-client': ['view_case_activities']
+            };
+            const strip = (json, gone) => JSON.stringify(parseJson(json, []).filter(p => !gone.includes(p)));
+            for (const [roleName, gone] of Object.entries(removed)) {
+                const roleRow = sqlite.prepare('SELECT id, permissions_json FROM roles WHERE name = ?').get(roleName);
+                if (roleRow) sqlite.prepare('UPDATE roles SET permissions_json = ? WHERE id = ?').run(strip(roleRow.permissions_json, gone), roleRow.id);
+                for (const u of sqlite.prepare('SELECT id, permissions_json FROM users WHERE role_slug = ? AND is_super_admin = 0').all(roleName)) {
+                    sqlite.prepare('UPDATE users SET permissions_json = ? WHERE id = ?').run(strip(u.permissions_json, gone), u.id);
+                }
+            }
+            for (const [name, label] of [['qa', 'Quality Checker (QC)'], ['post-processing', 'Post Processing']]) {
+                if (!sqlite.prepare('SELECT 1 FROM roles WHERE name = ?').get(name)) {
+                    sqlite.prepare('INSERT INTO roles (name, label, permissions_json, created_at) VALUES (?, ?, ?, ?)').run(name, label, JSON.stringify(ROLE_DEFAULT_PERMS[name]), new Date().toISOString().slice(0, 10));
+                }
+            }
+            sqlite.prepare("INSERT OR REPLACE INTO portal_settings (key, value_json) VALUES ('r3_roles_v1', '\"1\"')").run();
+        });
+    }
+
+    if (!sqlite.prepare("SELECT value_json FROM portal_settings WHERE key = 'r3_roles_v2'").get()) {
+        runTransaction(() => {
+            const keep = (json, roleName) => JSON.stringify(parseJson(json, []).filter(p => !p.startsWith('delete_') || (p === 'delete_draft_cases' && ['client', 'sub-client'].includes(roleName))));
+            for (const row of sqlite.prepare("SELECT id, name, permissions_json FROM roles WHERE name != 'super-admin'").all()) {
+                sqlite.prepare('UPDATE roles SET permissions_json = ? WHERE id = ?').run(keep(row.permissions_json, row.name), row.id);
+            }
+            for (const u of sqlite.prepare("SELECT id, role_slug, permissions_json FROM users WHERE is_super_admin = 0 AND role_slug != 'super-admin'").all()) {
+                sqlite.prepare('UPDATE users SET permissions_json = ? WHERE id = ?').run(keep(u.permissions_json, u.role_slug), u.id);
+            }
+            sqlite.prepare("INSERT OR REPLACE INTO portal_settings (key, value_json) VALUES ('r3_roles_v2', '\"1\"')").run();
+        });
+    }
+
+    if (!sqlite.prepare("SELECT value_json FROM portal_settings WHERE key = 'r3_roles_v3'").get()) {
+        runTransaction(() => {
+            const setPerms = (table, id, list) => sqlite.prepare(`UPDATE ${table} SET permissions_json = ? WHERE id = ?`).run(JSON.stringify(list), id);
+            const noAddress = json => parseJson(json, []).filter(p => !p.includes('shipment_address'));
+            for (const row of sqlite.prepare("SELECT id, name, permissions_json FROM roles WHERE name != 'super-admin'").all()) {
+                setPerms('roles', row.id, row.name === 'planner' ? ROLE_DEFAULT_PERMS.planner : noAddress(row.permissions_json));
+            }
+            for (const u of sqlite.prepare("SELECT id, role_slug, permissions_json FROM users WHERE is_super_admin = 0 AND role_slug != 'super-admin'").all()) {
+                setPerms('users', u.id, u.role_slug === 'planner' ? ROLE_DEFAULT_PERMS.planner : noAddress(u.permissions_json));
+            }
+            sqlite.prepare("INSERT OR REPLACE INTO portal_settings (key, value_json) VALUES ('r3_roles_v3', '\"1\"')").run();
         });
     }
 

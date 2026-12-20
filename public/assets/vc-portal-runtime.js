@@ -24,8 +24,48 @@
                 var mockWs = {
                     url: url,
                     readyState: 1,
-                    send: function () {},
+                    // The app's socket calls land here. Subscriptions are acknowledged; while the chat channel is open the server is asked
+                    // every 2 seconds for new messages, who is online and who is typing, and each answer is handed over as a socket event.
+                    send: function (raw) {
+                        var msg; try { msg = JSON.parse(raw); } catch (e) { return; }
+                        var channel = msg && (msg.channel || (msg.data && msg.data.channel));
+                        var emit = function (event, ch, data) { if (mockWs.onmessage) mockWs.onmessage({ data: JSON.stringify({ event: event, channel: ch, data: JSON.stringify(data) }) }); };
+                        if (msg.event === 'client-typing' && msg.data) {
+                            fetch('/api/chat/typing', { method: 'POST', credentials: 'include', headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'X-XSRF-TOKEN': decodeURIComponent((document.cookie.match(/XSRF-TOKEN=([^;]+)/) || [])[1] || '') }, body: JSON.stringify({ receiver_id: msg.data.receiver_id, typing: Boolean(msg.data.typing) }) }).catch(function () {});
+                            return;
+                        }
+                        if (msg.event !== 'pusher:subscribe' || !channel) return;
+                        emit('pusher_internal:subscription_succeeded', channel, channel.indexOf('presence-') === 0 ? { presence: { count: 0, ids: [], hash: {} } } : {});
+                        if (channel === 'presence-chat-presence') mockWs.presenceChannel = channel;
+                        if (channel.indexOf('private-chat.') !== 0 || mockWs.chatTimer) return;
+                        var after = -1, online = {}, typing = {};
+                        var diff = function (prev, ids, onAdd, onRemove) {
+                            var next = {};
+                            ids.forEach(function (id) { next[id] = true; if (!prev[id]) onAdd(id); });
+                            Object.keys(prev).forEach(function (id) { if (!next[id]) onRemove(Number(id)); });
+                            return next;
+                        };
+                        mockWs.chatTimer = setInterval(function () {
+                            if (document.hidden || mockWs.readyState !== 1) return;
+                            fetch('/api/chat/poll?after=' + after, { credentials: 'include', headers: { Accept: 'application/json' } })
+                                .then(function (res) { return res.ok ? res.json() : null; })
+                                .then(function (j) {
+                                    if (!j) return;
+                                    (j.data || []).forEach(function (m) { emit('MessageSent', channel, { data: m }); });
+                                    after = j.data && j.data.length ? j.data[j.data.length - 1].id : (after < 0 ? j.last_id : after);
+                                    if (mockWs.presenceChannel) {
+                                        online = diff(online, j.online || [],
+                                            function (id) { emit('pusher_internal:member_added', mockWs.presenceChannel, { user_id: String(id), user_info: { id: id } }); },
+                                            function (id) { emit('pusher_internal:member_removed', mockWs.presenceChannel, { user_id: String(id) }); });
+                                    }
+                                    typing = diff(typing, j.typing || [],
+                                        function (id) { emit('client-typing', channel, { sender_id: id, typing: true }); },
+                                        function (id) { emit('client-typing', channel, { sender_id: id, typing: false }); });
+                                }).catch(function () {});
+                        }, 2000);
+                    },
                     close: function () {
+                        clearInterval(this.chatTimer);
                         this.readyState = 3;
                         if (this.onclose) this.onclose({ code: 1000, reason: 'Normal closure', wasClean: true });
                     },
@@ -215,4 +255,177 @@
     } else {
         installBrandingObserver();
     }
+
+    // 3b. Chat extras the built app lacks: a way in from the top bar, file attachments, hiding chat from roles without it,
+    //     and the super admin's "who may chat with whom" table.
+    var chatCss = document.createElement('style');
+    chatCss.textContent = '.message-box-drop{display:none!important}' + // Reply / Forward / Copy / Delete have no code behind them
+        '.vc-no-chat .vc-chat-link,.vc-no-discussion .case-discussion-col{display:none!important}' + // planners have no chat and no case discussion (the server refuses both)
+        '.vc-chat-rules{position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:2000;display:flex;align-items:center;justify-content:center}' +
+        '.vc-chat-rules>div{background:#fff;color:#222;border-radius:8px;padding:20px;max-width:95vw;max-height:90vh;overflow:auto}' +
+        '.vc-chat-rules td,.vc-chat-rules th{padding:4px 8px;font-size:12px;text-align:center;border:1px solid #ddd}.vc-chat-rules th:first-child,.vc-chat-rules td:first-child{text-align:left;font-weight:600}';
+    document.head.appendChild(chatCss);
+    function xsrf() { return decodeURIComponent((document.cookie.match(/XSRF-TOKEN=([^;]+)/) || [])[1] || ''); }
+    function chatApi(url, opts) {
+        opts = opts || {};
+        opts.credentials = 'include';
+        opts.headers = Object.assign({ Accept: 'application/json', 'X-XSRF-TOKEN': xsrf() }, opts.json ? { 'Content-Type': 'application/json' } : {});
+        if (opts.json) opts.body = JSON.stringify(opts.json);
+        return fetch(url, opts).then(function (res) { return res.json().catch(function () { return null; }).then(function (j) { return { ok: res.ok, body: j }; }); });
+    }
+    function onAuthPage() { return /^\/(login|forgot-password|reset-password)/.test(location.pathname); }
+    function goTo(path) { history.pushState({}, '', path); window.dispatchEvent(new PopStateEvent('popstate')); }
+
+    var chatAccess = null, chatAsking = false;
+    function askChatAccess() {
+        if (chatAsking || document.hidden) return;
+        if (onAuthPage()) { chatAccess = null; return; }
+        chatAsking = true;
+        chatApi('/api/chat/access').then(function (r) {
+            chatAsking = false;
+            chatAccess = r.ok && r.body ? r.body.data : null;
+            document.documentElement.classList.toggle('vc-no-chat', !chatAccess || !chatAccess.enabled);
+            document.documentElement.classList.toggle('vc-no-discussion', Boolean(chatAccess && chatAccess.hide_discussion));
+            if (chatAccess) chatExtras(); // the page may already be fully drawn, so do not wait for its next change
+        }).catch(function () { chatAsking = false; });
+    }
+    setInterval(askChatAccess, 30000); // also tells the server this user is online
+
+    // The app remembers who you are chatting with internally; the thread request is the one place it shows.
+    var chatPeerId = null;
+    var xhrOpen = XMLHttpRequest.prototype.open;
+    XMLHttpRequest.prototype.open = function (method, url) {
+        var m = String(url).match(/\/api\/chat\/(\d+)(\/mark-as-read)?(\?|$)/);
+        if (m) chatPeerId = Number(m[1]);
+        return xhrOpen.apply(this, arguments);
+    };
+
+    function showChatRules() {
+        chatApi('/api/chat/rules').then(function (r) {
+            if (!r.ok) return;
+            var roles = r.body.data.roles, rules = r.body.data.rules, keys = Object.keys(roles);
+            var wrap = document.createElement('div'); wrap.className = 'vc-chat-rules';
+            var box = document.createElement('div'); wrap.appendChild(box);
+            var h = document.createElement('h5'); h.textContent = 'Chat permissions'; box.appendChild(h);
+            var p = document.createElement('p'); p.className = 'text-muted'; p.textContent = 'Tick who each role (row) may start a chat with (column). A row with no ticks has no chat at all. Clinic users only ever reach their own clinic.'; box.appendChild(p);
+            var table = document.createElement('table'), head = table.insertRow();
+            head.appendChild(document.createElement('th')).textContent = 'Role \u2192 may message';
+            keys.forEach(function (k) { head.appendChild(document.createElement('th')).textContent = roles[k]; });
+            keys.forEach(function (from) {
+                var row = table.insertRow(); row.insertCell().textContent = roles[from];
+                keys.forEach(function (to) {
+                    var cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = (rules[from] || []).indexOf(to) !== -1;
+                    cb.setAttribute('aria-label', roles[from] + ' may message ' + roles[to]);
+                    cb.dataset.from = from; cb.dataset.to = to; row.insertCell().appendChild(cb);
+                });
+            });
+            box.appendChild(table);
+            var bar = document.createElement('div'); bar.className = 'mt-3 d-flex gap-2 justify-content-end'; box.appendChild(bar);
+            var cancel = document.createElement('button'); cancel.className = 'btn btn-light btn-sm'; cancel.textContent = 'Close'; cancel.onclick = function () { wrap.remove(); }; bar.appendChild(cancel);
+            var save = document.createElement('button'); save.className = 'btn btn-primary btn-sm'; save.textContent = 'Save'; bar.appendChild(save);
+            save.onclick = function () {
+                var out = {}; keys.forEach(function (k) { out[k] = []; });
+                table.querySelectorAll('input:checked').forEach(function (cb) { out[cb.dataset.from].push(cb.dataset.to); });
+                chatApi('/api/chat/rules', { method: 'PUT', json: { rules: out } }).then(function (res) { save.textContent = res.ok ? 'Saved' : 'Failed'; if (res.ok) setTimeout(function () { wrap.remove(); }, 600); });
+            };
+            document.body.appendChild(wrap);
+        });
+    }
+
+    function chatExtras() {
+        if (onAuthPage()) { chatAccess = null; return; }
+        if (!chatAccess) { askChatAccess(); return; }
+        // way in: an icon beside the notification bell
+        var bell = document.getElementById('page-header-notifications-dropdown');
+        if (bell && !document.querySelector('.vc-chat-link')) {
+            var link = document.createElement('button');
+            link.type = 'button'; link.className = 'vc-chat-link btn btn-icon btn-topbar btn-ghost-secondary rounded-circle';
+            link.title = 'Messages'; link.setAttribute('aria-label', 'Messages');
+            link.innerHTML = '<i class="ri-message-3-line fs-22"></i>';
+            link.onclick = function () { goTo('/messages'); };
+            var holder = bell.closest('.dropdown') || bell;
+            holder.parentNode.insertBefore(link, holder);
+        }
+        if (location.pathname !== '/messages') return;
+        if (!chatAccess.enabled) { goTo('/dashboard'); return; }
+        var title = document.querySelector('h5.fw-semibold');
+        if (chatAccess.can_manage && title && title.textContent.trim() === 'Messages' && !document.querySelector('.vc-chat-rules-btn')) {
+            var b = document.createElement('button'); b.type = 'button'; b.className = 'vc-chat-rules-btn btn btn-sm btn-soft-primary mt-2'; b.textContent = 'Chat permissions'; b.onclick = showChatRules;
+            title.parentNode.appendChild(b);
+        }
+        // attach a file: upload it, then send the returned text through the app's own send button
+        var form = document.querySelector('.chat-input-section form');
+        if (form && !form.querySelector('.vc-chat-attach')) {
+            var input = form.querySelector('input.chat-input');
+            var pick = document.createElement('input'); pick.type = 'file'; pick.multiple = true; pick.hidden = true;
+            var clip = document.createElement('button'); clip.type = 'button'; clip.className = 'vc-chat-attach btn btn-md btn-link text-decoration-none'; clip.title = 'Attach files'; clip.setAttribute('aria-label', 'Attach files');
+            clip.innerHTML = '<i class="ri-attachment-2 align-middle"></i>';
+            clip.onclick = function () { if (!input.disabled) pick.click(); };
+            // Several files may be picked at once; each is uploaded and sent as its own message, one after the other.
+            pick.onchange = function () {
+                var queue = Array.prototype.slice.call(pick.files, 0, 10);
+                pick.value = '';
+                (function next() {
+                    var file = queue.shift();
+                    if (!file) return;
+                    var fd = new FormData(); fd.append('file', file);
+                    chatApi('/api/chat/attachments', { method: 'POST', body: fd }).then(function (r) {
+                        if (!r.ok) { alert(file.name + ': ' + ((r.body && r.body.message) || 'could not be uploaded.')); return next(); }
+                        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, r.body.data.text);
+                        input.dispatchEvent(new Event('input', { bubbles: true }));
+                        setTimeout(function () { var send = form.querySelector('.chat-send'); if (send) send.click(); setTimeout(next, 700); }, 150);
+                    });
+                })();
+            };
+            var slot = form.querySelector('.chat-input-links .links-list-item');
+            slot.appendChild(clip); slot.appendChild(pick);
+        }
+        // show sent files as a link (and a preview for pictures) instead of raw text
+        document.querySelectorAll('.ctext-content:not(.vc-file)').forEach(function (el) {
+            var m = el.textContent.trim().match(/^\ud83d\udcce (.+) (\/uploads\/[A-Za-z0-9._-]+)$/);
+            if (!m) return;
+            el.classList.add('vc-file');
+            var a = document.createElement('a'); a.href = m[2]; a.download = m[1]; a.textContent = '\ud83d\udcce ' + m[1];
+            el.textContent = ''; el.appendChild(a);
+            if (/\.(png|jpe?g|gif|webp)$/i.test(m[1])) { var img = document.createElement('img'); img.src = m[2]; img.alt = m[1]; img.style.cssText = 'display:block;max-width:220px;max-height:220px;margin-top:6px;border-radius:6px'; el.appendChild(img); }
+        });
+    }
+    new MutationObserver(chatExtras).observe(document.documentElement, { childList: true, subtree: true });
+
+    // 4. QC assignment: a dropdown on the "Case QA" card for users allowed to assign cases.
+    var qcUsers; // undefined = not asked yet, null = not allowed
+    function qcFetch(url, opts) {
+        var xsrf = decodeURIComponent((document.cookie.match(/XSRF-TOKEN=([^;]+)/) || [])[1] || '');
+        opts = opts || {};
+        opts.credentials = 'include';
+        opts.headers = { Accept: 'application/json', 'Content-Type': 'application/json', 'X-XSRF-TOKEN': xsrf };
+        return fetch(url, opts).then(function (res) { return res.ok ? res.json() : null; });
+    }
+    function addQcPicker() {
+        var m = location.pathname.match(/^\/cases\/([^/]+)\/view/);
+        var icon = document.querySelector('.case-meta-card__icon--qa');
+        if (!m || !icon || qcUsers === null) return;
+        var card = icon.closest('article');
+        if (!card || card.querySelector('.vc-qc-picker')) return;
+        if (qcUsers === undefined) {
+            qcUsers = null;
+            qcFetch('/api/qc-users').then(function (j) { qcUsers = j && j.data && j.data.length ? j.data : null; addQcPicker(); });
+            return;
+        }
+        var sel = document.createElement('select');
+        sel.className = 'vc-qc-picker form-select form-select-sm mt-2';
+        sel.setAttribute('aria-label', 'Assign QC');
+        sel.appendChild(new Option('Assign QC…', ''));
+        qcUsers.forEach(function (u) { sel.appendChild(new Option(u.fullName, u.id)); });
+        sel.addEventListener('change', function () {
+            if (!sel.value) return;
+            qcFetch('/api/cases/' + m[1] + '/assign-qa', { method: 'PATCH', body: JSON.stringify({ qa_id: Number(sel.value) }) }).then(function (j) {
+                var value = card.querySelector('.case-meta-card__value') || card.querySelectorAll('p')[1];
+                if (j && value) value.textContent = j.data.qa.fullName;
+                sel.value = '';
+            });
+        });
+        card.appendChild(sel);
+    }
+    new MutationObserver(addQcPicker).observe(document.documentElement, { childList: true, subtree: true });
 })();

@@ -115,18 +115,19 @@ async function api(method, urlPath, token, body = undefined, extraHeaders = {}) 
         iprFd.append('ipr_chart_pdf', new Blob([PDF_BYTES], { type: 'application/pdf' }), 'plan.pdf');
         const iprRes = await fetch(`${BASE}/api/cases/1/treatment-plans/1/document`, {
             method: 'POST',
-            headers: { Authorization: `Bearer ${planner}` },
+            headers: { Authorization: `Bearer ${admin}` },
             body: iprFd
         });
         assert.strictEqual(iprRes.status, 200, 'POST document accepts teeth_chart + ipr_chart_pdf');
         const iprJson = await iprRes.json();
         assert(iprJson.data.plan_document_data.images?.teeth_chart?.startsWith('/uploads/'), 'teeth_chart persisted');
 
-        const newPlan = await api('POST', '/api/cases/2/treatment-plans', planner, { title: 'R2 Plan 2', upper_aligner_count: 14, lower_aligner_count: 12 });
-        assert.strictEqual(newPlan.status, 201, 'Planner can create treatment plan');
+        const newPlan = await api('POST', '/api/cases/2/treatment-plans', admin, { title: 'R2 Plan 2', upper_aligner_count: 14, lower_aligner_count: 12 });
+        assert.strictEqual(newPlan.status, 201, 'Admin can create treatment plan');
+        assert.strictEqual((await api('POST', '/api/cases/2/treatment-plans', planner, { title: 'No' })).status, 403, 'Planner cannot upload plans (post-processing does)');
         const createdPlanId = newPlan.json.data.id;
-        assert.strictEqual((await api('POST', `/api/cases/2/treatment-plans/${createdPlanId}`, planner, { title: 'R2 Plan 2 Edited' })).status, 200, 'Planner can update plan');
-        assert.strictEqual((await api('DELETE', `/api/cases/2/treatment-plans/${createdPlanId}`, planner)).status, 200, 'Planner can delete unapproved plan');
+        assert.strictEqual((await api('POST', `/api/cases/2/treatment-plans/${createdPlanId}`, admin, { title: 'R2 Plan 2 Edited' })).status, 200, 'Admin can update plan');
+        assert.strictEqual((await api('DELETE', `/api/cases/2/treatment-plans/${createdPlanId}`, admin)).status, 200, 'Admin can delete unapproved plan');
 
         assert.strictEqual((await api('POST', '/api/cases/1/treatment-plans/1/review', docA, { rating: 5, comment: 'Great occlusion' })).status, 200, 'Doctor can submit review');
         const rejRes = await api('PATCH', '/api/cases/1/treatment-plans/1/status', docA, { status: 'client-request-modifications', modification_notes: 'Adjust tooth 12' });
@@ -147,9 +148,10 @@ async function api(method, urlPath, token, body = undefined, extraHeaders = {}) 
 
         // 4. CLN-03 & CLN-05 & CLN-07
         const case2Planner = await api('GET', '/api/cases/2', planner);
-        assert(case2Planner.json.data.changeable_statuses && Object.keys(case2Planner.json.data.changeable_statuses).length > 5, 'GET /api/cases/:id exposes changeable_statuses');
+        assert(case2Planner.json.data.changeable_statuses && Object.keys(case2Planner.json.data.changeable_statuses).join() === 'check-plan-quality', 'planner may only pick Plan Ready For QC');
         assert(case2Planner.json.data.treatment_plans.every(p => !p.simulation_link || p.simulation_link.startsWith('http')), 'simulation_link formatted as absolute URL');
-        assert.strictEqual((await api('PATCH', '/api/cases/2/status', planner, { status: 'plan-qa-cleared' })).status, 200, 'Planner can advance planning status');
+        assert.strictEqual((await api('PATCH', '/api/cases/2/status', planner, { status: 'check-plan-quality' })).status, 200, 'Planner can send a case to QC');
+        assert.strictEqual((await api('PATCH', '/api/cases/2/status', planner, { status: 'plan-qa-cleared' })).status, 403, 'Planner cannot clear QC');
         assert.strictEqual((await api('PATCH', '/api/cases/2/status', planner, { status: 'plan-approved' })).status, 403, 'Planner still blocked from directly setting plan-approved');
 
         const case4 = await api('GET', '/api/cases/4', docB);
@@ -159,13 +161,13 @@ async function api(method, urlPath, token, body = undefined, extraHeaders = {}) 
 
         const plannerPerms = await api('GET', '/api/permissions/current-user', planner);
         const flatPlanner = Object.values(plannerPerms.json.data || {}).flat().map(p => p.name);
-        assert(flatPlanner.includes('can_comment_to_client') && flatPlanner.includes('poke_case_members'), 'Planner has can_comment_to_client and poke_case_members');
+        assert.deepStrictEqual(flatPlanner.slice().sort(), ['change_case_status', 'view_cases'], 'Planner only views cases and sends them to QC');
 
-        await api('POST', '/api/cases/1/comments', planner, { content: 'Internal planner note', is_client_specific: 'No' });
-        const clientVisPost = await api('POST', '/api/cases/1/comments', planner, { content: 'Client visible planner note', is_client_specific: 'Yes' });
+        await api('POST', '/api/cases/1/comments', admin, { content: 'Internal planner note', is_client_specific: 'No' });
+        const clientVisPost = await api('POST', '/api/cases/1/comments', admin, { content: 'Client visible planner note', is_client_specific: 'Yes' });
         assert.strictEqual(clientVisPost.status, 201);
         assert.strictEqual(clientVisPost.json.data.is_client_specific, 'Yes');
-        assert.strictEqual(clientVisPost.json.data.user.role.value, 'planner');
+        assert.strictEqual(clientVisPost.json.data.user.role.value, 'super-admin');
         const docComments = await api('GET', '/api/cases/1/comments?per_page=50', docA);
         assert(!docComments.json.data.some(c => c.content.includes('Internal planner note')), 'Internal comments hidden from client role');
         assert(docComments.json.data.some(c => c.content.includes('Client visible planner note')), 'Shared planner note visible to client role');
@@ -286,7 +288,8 @@ async function api(method, urlPath, token, body = undefined, extraHeaders = {}) 
         assert.strictEqual((await api('POST', '/broadcasting/auth', docA, { socket_id: '1.2', channel_name: 'private-chat.2' })).status, 200);
         assert.strictEqual((await api('POST', '/broadcasting/auth', docA, { socket_id: '1.2', channel_name: 'private-chat.1' })).status, 403);
 
-        const acts = await api('GET', '/api/cases/1/activities', docA);
+        assert.strictEqual((await api('GET', '/api/cases/1/activities', docA)).status, 403, 'activities are hidden from doctors');
+        const acts = await api('GET', '/api/cases/1/activities', admin);
         assert(acts.json.data.every(a => !String(a.event).startsWith('IDOR_') && a.event !== 'VIEW_CASE_DETAIL' && a.user?.fullName && a.created_at?.timestamp));
 
         // 7. Browser checks (simulation perf + preset lookAt, planner dashboard, SPA listener soak)
