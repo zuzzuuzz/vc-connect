@@ -2937,6 +2937,19 @@ app.patch('/api/cases/:id/status', requireAuth, loadCaseParam('id'), (req, res) 
     if (role === 'vendor' && !VENDOR_ALLOWED_STATUSES.has(val)) {
         return res.status(403).json({ success: false, message: 'Forbidden: Vendors can only update manufacturing and delivery statuses.' });
     }
+    // Block non-admins from skipping a case straight into manufacturing/shipping before it has reached plan approval.
+    // shortcut: forward-gate only; a full per-transition state machine (incl. legal backward correction loops) may need product rules.
+    if (!['super-admin', 'admin'].includes(role)) {
+        const order = Object.keys(CASE_STATUS_MAP);
+        const approvalIdx = order.indexOf('plan-approved');
+        const manufacturingIdx = order.indexOf('plan-step-files-needed');
+        const curIdx = order.indexOf(req.caseRow.status_value);
+        const tgtIdx = order.indexOf(val);
+        const isCancel = val === 'cancelled' || val === 'case-canceled';
+        if (!isCancel && manufacturingIdx >= 0 && tgtIdx >= manufacturingIdx && curIdx < approvalIdx) {
+            return res.status(409).json({ success: false, message: 'Case must reach treatment-plan approval before entering manufacturing or shipping.' });
+        }
+    }
     const statusObj = {
         value: val,
         label: CASE_STATUS_MAP[val] || val.split('-').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' '),
@@ -3165,7 +3178,8 @@ app.patch('/api/cases/:caseId/step-files/:fileId/status', ...requireCaseAccess('
         'client-request-modifications': { value: 'revision-requested', label: 'Revision Requested', color: 'warning' },
         'client-review-pending': { value: 'client-review-pending', label: 'Pending Review', color: 'info' }
     };
-    const nextStatus = statusLabels[statusRaw] || { value: sanitizeText(statusRaw || 'approved'), label: sanitizeText(statusRaw || 'Approved'), color: 'info' };
+    const nextStatus = statusLabels[statusRaw];
+    if (!nextStatus) return res.status(400).json({ success: false, message: 'Invalid step file status value.' });
     const nowStr = formatClinicDateTime();
     db.sqlite.prepare('UPDATE step_files SET status_json = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(nextStatus), nowStr, fileId);
     if (nextStatus.value === 'approved' && req.caseRow.status_value === 'plan-step-files-ready') {
@@ -3867,7 +3881,13 @@ app.patch('/api/cases/:caseId/treatment-plans/:planId/status', ...requireCaseAcc
     const planId = parseInt(req.params.planId, 10);
     const planRow = db.sqlite.prepare('SELECT * FROM treatment_plans WHERE id = ? AND case_id = ?').get(planId, req.caseRow.id);
     if (!planRow) return res.status(404).json({ success: false, message: 'Treatment plan not found.' });
-    const cleanSt = sanitizeText(status || 'pending-review');
+    // Plan statuses mirror case workflow phases; accept those plus a few plan-only states, reject arbitrary labels.
+    const allowedPlanStatuses = new Set([...ALLOWED_CASE_STATUSES, 'pending-review', 'under-review', 'draft', 'submitted', 'on-hold']);
+    const reqStatus = status || 'pending-review';
+    if (!allowedPlanStatuses.has(reqStatus)) {
+        return res.status(400).json({ success: false, message: 'Invalid treatment plan status value.' });
+    }
+    const cleanSt = sanitizeText(reqStatus);
     const stObj = { value: cleanSt, label: cleanSt.replace(/-/g, ' ').replace(/\b\w/g, c => c.toUpperCase()), color: 'info' };
     db.sqlite.prepare('UPDATE treatment_plans SET status_value = ?, status_json = ? WHERE id = ?').run(cleanSt, JSON.stringify(stObj), planId);
     res.json({ success: true, message: 'Treatment plan status updated successfully', data: formatPlanForApi(req, db.sqlite.prepare('SELECT * FROM treatment_plans WHERE id = ?').get(planId)) });
@@ -4144,22 +4164,44 @@ app.put(['/api/clients/:id/update-shipment-addresses', '/api/clients/:id/edit-sh
     res.json({ success: true, message: 'Shipment addresses saved successfully' });
 });
 
+// Keys that must never be mass-assigned into clients.extra_json, and the entitlement flags which only admins may change.
+const RESERVED_CLIENT_KEYS = new Set(['_method', 'id', 'is_super_admin', 'role_slug', 'role', 'permissions', 'permissions_json', 'password', 'password_hash', 'password_salt', 'client_id', 'is_manufacturing_active', 'is_express_delivery_active', 'is_alphanumeric_case_id_active', 'is_sub_clients_allowed']);
+function sanitizeClientExtra(v, depth = 0) {
+    if (depth > 6) return null;
+    if (typeof v === 'string') return sanitizeText(v);
+    if (Array.isArray(v)) return v.slice(0, 200).map(x => sanitizeClientExtra(x, depth + 1));
+    if (v && typeof v === 'object') {
+        const out = {};
+        for (const [k, val] of Object.entries(v)) {
+            if (RESERVED_CLIENT_KEYS.has(k)) continue;
+            out[sanitizeText(String(k)).slice(0, 80)] = sanitizeClientExtra(val, depth + 1);
+        }
+        return out;
+    }
+    if (typeof v === 'number' || typeof v === 'boolean' || v === null) return v;
+    return null;
+}
 const updateClientSectionHandler = (req, res) => {
     const clientId = parseInt(req.params.id, 10);
     if (!canEditClient(req.user, clientId)) return res.status(403).json({ success: false, message: 'Forbidden.' });
     const existing = db.sqlite.prepare('SELECT * FROM clients WHERE id = ?').get(clientId);
     if (!existing) return res.status(404).json({ success: false, message: 'Client not found' });
     const body = req.body || {};
+    const isAdmin = ['super-admin', 'admin'].includes(getUserRole(req.user));
     const extra = db.parseJson(existing.extra_json, {});
     for (const [k, v] of Object.entries(body)) {
-        if (k === '_method') continue;
-        if (typeof v === 'string') extra[k] = sanitizeText(v);
-        else if (typeof v === 'number' || typeof v === 'boolean' || Array.isArray(v) || (v && typeof v === 'object')) extra[k] = v;
+        if (RESERVED_CLIENT_KEYS.has(k)) continue;
+        extra[k] = sanitizeClientExtra(v);
     }
-    const mfg = body.is_manufacturing_active !== undefined ? (String(body.is_manufacturing_active).toUpperCase() === 'YES' || body.is_manufacturing_active === true ? 'YES' : 'NO') : existing.is_manufacturing_active;
-    const exp = body.is_express_delivery_active !== undefined ? (String(body.is_express_delivery_active).toUpperCase() === 'YES' || body.is_express_delivery_active === true ? 'YES' : 'NO') : existing.is_express_delivery_active;
-    const alpha = body.is_alphanumeric_case_id_active !== undefined ? (String(body.is_alphanumeric_case_id_active).toUpperCase() === 'YES' || body.is_alphanumeric_case_id_active === true ? 'YES' : 'NO') : existing.is_alphanumeric_case_id_active;
-    const subAllowed = body.is_sub_clients_allowed !== undefined ? (String(body.is_sub_clients_allowed).toUpperCase() === 'YES' || body.is_sub_clients_allowed === true ? 'YES' : 'NO') : existing.is_sub_clients_allowed;
+    if (JSON.stringify(extra).length > 65536) {
+        return res.status(413).json({ success: false, message: 'Client profile data is too large.' });
+    }
+    // Commercial entitlement flags are admin-only; a clinic editing its own record cannot grant itself these.
+    const coerceYesNo = (cur, raw) => raw === undefined ? cur : ((String(raw).toUpperCase() === 'YES' || raw === true) ? 'YES' : 'NO');
+    const mfg = isAdmin ? coerceYesNo(existing.is_manufacturing_active, body.is_manufacturing_active) : existing.is_manufacturing_active;
+    const exp = isAdmin ? coerceYesNo(existing.is_express_delivery_active, body.is_express_delivery_active) : existing.is_express_delivery_active;
+    const alpha = isAdmin ? coerceYesNo(existing.is_alphanumeric_case_id_active, body.is_alphanumeric_case_id_active) : existing.is_alphanumeric_case_id_active;
+    const subAllowed = isAdmin ? coerceYesNo(existing.is_sub_clients_allowed, body.is_sub_clients_allowed) : existing.is_sub_clients_allowed;
     db.sqlite.prepare('UPDATE clients SET is_manufacturing_active = ?, is_express_delivery_active = ?, is_alphanumeric_case_id_active = ?, is_sub_clients_allowed = ?, extra_json = ?, updated_at = ? WHERE id = ?')
         .run(mfg, exp, alpha, subAllowed, JSON.stringify(extra), formatClinicDateTime(), clientId);
     res.json({ success: true, message: 'Client settings updated successfully', data: db.mapClientRow(db.sqlite.prepare('SELECT * FROM clients WHERE id = ?').get(clientId)) });

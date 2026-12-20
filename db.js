@@ -982,9 +982,10 @@ function createDatabase(customPath = null, options = {}) {
         const userCount = sqlite.prepare('SELECT COUNT(*) AS cnt FROM users').get().cnt;
         if (userCount > 0) return;
 
-        const bootstrapPassword = process.env.SEED_DEFAULT_PASSWORD || (process.env.NODE_ENV === 'production' ? null : 'VelourSecure2026!#');
+        // Only development gets the built-in seed password. Any other NODE_ENV (production, staging, or unset) must supply SEED_DEFAULT_PASSWORD.
+        const bootstrapPassword = process.env.SEED_DEFAULT_PASSWORD || (process.env.NODE_ENV === 'development' ? 'VelourSecure2026!#' : null);
         if (!bootstrapPassword) {
-            throw new Error('Production startup aborted: database has no users and SEED_DEFAULT_PASSWORD is not configured.');
+            throw new Error('Startup aborted: database has no users and SEED_DEFAULT_PASSWORD is not configured (required unless NODE_ENV=development).');
         }
 
         let portalConfig = {};
