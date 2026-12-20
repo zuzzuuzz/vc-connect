@@ -119,12 +119,15 @@ async function serveR2Object(env, r2Key, extraHeaders) {
   return new Response(obj.body, { status: 200, headers });
 }
 
+async function batchD1Statements(d1, stmts, chunkSize = 40) {
+  for (let i = 0; i < stmts.length; i += chunkSize) {
+    await d1.batch(stmts.slice(i, i + chunkSize));
+  }
+}
+
 async function runD1SchemaAndBackfill(d1, db) {
   const schemaStmts = db.getSchemaStatements(true);
-  for (let i = 0; i < schemaStmts.length; i += 15) {
-    const chunk = schemaStmts.slice(i, i + 15);
-    await d1.batch(chunk.map(s => d1.prepare(s)));
-  }
+  await batchD1Statements(d1, schemaStmts.map(s => d1.prepare(s)), 15);
   const countRow = await d1.prepare('SELECT COUNT(*) AS cnt FROM users').first();
   if (Number(countRow?.cnt || 0) === 0) {
     const dump = db.exportTableDump(D1_SYNC_TABLES);
@@ -139,9 +142,35 @@ async function runD1SchemaAndBackfill(d1, db) {
         insStmts.push(d1.prepare(sql).bind(...cols.map(c => row[c] ?? null)));
       }
     }
-    for (let i = 0; i < insStmts.length; i += 40) {
-      await d1.batch(insStmts.slice(i, i + 40));
+    await batchD1Statements(d1, insStmts);
+    return;
+  }
+
+  // Reconcile DO startup migrations (e.g. r2_perms_v4, r2_perms_v5, r2_admin_email_v1) that ran before D1 write sync was armed.
+  let migRow = null;
+  try {
+    migRow = await d1.prepare("SELECT value_json FROM portal_settings WHERE key = 'r2_admin_email_v1'").first();
+  } catch (e) {}
+  if (!migRow) {
+    const dump = db.exportTableDump(['portal_settings', 'roles', 'users']);
+    const syncStmts = [];
+    const upsertConfig = [
+      { table: 'portal_settings', conflictCol: 'key' },
+      { table: 'roles', conflictCol: 'id' },
+      { table: 'users', conflictCol: 'id' }
+    ];
+    for (const { table, conflictCol } of upsertConfig) {
+      const rows = dump[table];
+      if (!Array.isArray(rows) || rows.length === 0) continue;
+      const cols = Object.keys(rows[0]);
+      const updateCols = cols.filter(c => c !== conflictCol);
+      if (cols.length === 0 || updateCols.length === 0) continue;
+      const sql = `INSERT INTO ${table} (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')}) ON CONFLICT(${conflictCol}) DO UPDATE SET ${updateCols.map(c => `${c}=excluded.${c}`).join(',')}`;
+      for (const row of rows) {
+        syncStmts.push(d1.prepare(sql).bind(...cols.map(c => row[c] ?? null)));
+      }
     }
+    await batchD1Statements(d1, syncStmts);
   }
 }
 
@@ -180,13 +209,21 @@ export class VcConnectDurableObject extends DurableObject {
           } catch (e) {}
         }
 
+        const bindD1Statements = stmts => stmts.map(([sql, params]) => {
+          const stmt = d1.prepare(sql);
+          return Array.isArray(params) && params.length > 0 ? stmt.bind(...params) : stmt;
+        });
+
+        let pendingStartupWrites = [];
         const onWriteBatch = stmts => {
-          if (!d1 || !this.d1Ready || !Array.isArray(stmts) || stmts.length === 0) return;
-          const prepared = [];
-          for (const [sql, params] of stmts) {
-            const stmt = d1.prepare(sql);
-            prepared.push(Array.isArray(params) && params.length > 0 ? stmt.bind(...params) : stmt);
+          if (!d1 || !Array.isArray(stmts) || stmts.length === 0) return;
+          if (!this.d1Ready) {
+            if (!initialHydrateRows) {
+              pendingStartupWrites.push(...stmts);
+            }
+            return;
           }
+          const prepared = bindD1Statements(stmts);
           for (let i = 0; i < prepared.length; i += 40) {
             const chunk = prepared.slice(i, i + 40);
             this.ctx.waitUntil(
@@ -204,6 +241,11 @@ export class VcConnectDurableObject extends DurableObject {
         if (d1) {
           await runD1SchemaAndBackfill(d1, db);
           this.d1Ready = true;
+          if (pendingStartupWrites.length > 0) {
+            const startupPrepared = bindD1Statements(pendingStartupWrites);
+            pendingStartupWrites = [];
+            await batchD1Statements(d1, startupPrepared);
+          }
         }
 
         const { app } = createApp({
