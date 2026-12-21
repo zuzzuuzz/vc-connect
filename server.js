@@ -928,7 +928,8 @@ function isOnlyQc(user) {
 function canAccessClient(user, clientId) {
     if (!user) return false;
     const role = getUserRole(user);
-    if (['super-admin', 'admin', 'case-coordinator', 'planner', 'qa', 'post-processing', 'accounts'].includes(role)) return true;
+    // Back-office roles (planner, QC, post-processing, lab) work from the case, not the clinic. Accounts keeps the billing routes only.
+    if (['super-admin', 'admin', 'case-coordinator', 'accounts'].includes(role)) return true;
     if (role === 'client' || role === 'sub-client') {
         return Number(user.client_id) === Number(clientId);
     }
@@ -2331,15 +2332,16 @@ function getCasesFilterOptionsPayload(user) {
         ? allClients.filter(c => Number(c.id) === Number(user.client_id))
         : (role === 'accounts' || role === 'none' ? [] : allClients);
 
+    const namesOnly = ['planner', 'qa', 'post-processing', 'vendor'].includes(role);
     const clientsList = scopedClients.map(c => ({
         id: c.id,
         name: c.name,
         case_id_prefix: c.case_id_prefix || 'VELOUR',
         is_express_delivery_active: c.is_express_delivery_active || 'YES',
         is_alphanumeric_case_id_active: c.is_alphanumeric_case_id_active || 'YES',
-        sub_clients: c.sub_clients || [],
-        addresses: c.addresses || [],
-        shipment_addresses: c.addresses || []
+        sub_clients: namesOnly ? [] : (c.sub_clients || []),
+        addresses: namesOnly ? [] : (c.addresses || []),
+        shipment_addresses: namesOnly ? [] : (c.addresses || [])
     }));
 
     const doctorsSql = (role === 'client' || role === 'sub-client')
@@ -4322,7 +4324,7 @@ app.get('/api/clients/verify-case-id-prefix', requirePermission('manage_users_ro
 
 app.get('/api/clients/:id', requireAuth, (req, res) => {
     const clientId = parseInt(req.params.id, 10);
-    if (!canAccessClient(req.user, clientId)) {
+    if (!canAccessClient(req.user, clientId) || getUserRole(req.user) === 'accounts') {
         return res.status(404).json({ message: `Client #${req.params.id} not found.` });
     }
     const row = db.sqlite.prepare('SELECT * FROM clients WHERE id = ?').get(clientId);
@@ -4446,6 +4448,20 @@ async function updateClientHandler(req, res) {
     const email = body.email ? sanitizeText(String(body.email)) : existing.email;
     const phone = body.phone ? sanitizeText(String(body.phone)) : existing.phone;
     const staffEdit = ['super-admin', 'admin'].includes(getUserRole(req.user));
+    const existingAddrs = db.parseJson(existing.addresses_json, []);
+    // "label" is added on the way out, so it is left out of the comparison.
+    const addrKey = list => JSON.stringify([].concat(list || []).map(a => Object.entries(a || {}).filter(([k, v]) => k !== 'label' && v !== null && v !== '').map(([k, v]) => [k, String(v)]).sort()));
+    const lockedChange = (rawAddrs !== undefined && !mayChangeAddress(req.user, 'change_shipment_address') && addrKey(rawAddrs) !== addrKey(existingAddrs))
+        ? ADDRESS_LOCKED
+        : (!staffEdit && ((body.case_id_prefix && String(body.case_id_prefix).toUpperCase().trim() !== String(existing.case_id_prefix || '').toUpperCase())
+            || (body.login_uri && String(body.login_uri).trim().toLowerCase() !== String(existing.login_uri || '').toLowerCase())
+            || (body.last_case_number !== undefined && body.last_case_number !== '' && Number(body.last_case_number) !== Number(existing.last_case_number))))
+            ? 'The case ID prefix, portal login address and case numbering can only be changed by VelourCare. Please contact VelourCare to update them.'
+            : null;
+    if (lockedChange) {
+        cleanupUploadedFiles(req);
+        return res.status(403).json({ success: false, message: lockedChange, errors: { general: [lockedChange] } });
+    }
     const prefix = staffEdit && body.case_id_prefix ? sanitizeText(String(body.case_id_prefix).toUpperCase().trim().slice(0, 12)) : existing.case_id_prefix;
     const country = body.country ? sanitizeText(String(body.country)) : existing.country;
     const lastCaseNum = staffEdit && body.last_case_number !== undefined ? (parseInt(body.last_case_number, 10) || 0) : existing.last_case_number;
@@ -4458,8 +4474,6 @@ async function updateClientHandler(req, res) {
         extra.cover_page_content = sanitizeRichHtml(body.cover_page_content);
     }
     if (typeof body.bio === 'string') extra.bio = sanitizeRichHtml(body.bio); // shown with innerHTML on the profile page
-    const existingAddrs = db.parseJson(existing.addresses_json, []);
-    // The profile form re-sends the address list on every save, so a locked user's copy is ignored rather than refused.
     const addrs = rawAddrs !== undefined && mayChangeAddress(req.user, 'change_shipment_address') ? rawAddrs : (Array.isArray(existingAddrs) ? existingAddrs : []);
     db.sqlite.prepare('UPDATE clients SET name = ?, company_title = ?, email = ?, phone = ?, case_id_prefix = ?, country = ?, last_case_number = ?, login_uri = ?, addresses_json = ?, extra_json = ?, updated_at = ? WHERE id = ?')
         .run(name, companyTitle, email, phone, prefix, country, lastCaseNum, loginUri, JSON.stringify(addrs), JSON.stringify(extra), formatClinicDateTime(), clientId);

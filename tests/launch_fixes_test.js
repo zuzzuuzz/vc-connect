@@ -259,7 +259,19 @@ const login = async u => (await api('POST', '/api/auth/login', null, { username:
         assert.strictEqual((await api('DELETE', '/api/Users/' + doomed, plain)).status, 403, 'delete rule holds in any letter case');
         assert.strictEqual((await api('DELETE', `/api/users/${doomed}/`, plain)).status, 403, 'delete rule holds with a trailing slash');
         const clinicBefore = (await api('GET', '/api/clients/1', admin)).json.data;
-        assert.strictEqual((await api('PUT', '/api/clients/1', doc, { addresses: [{ id: 1, title: 'X', address_line_1: 'Elsewhere', is_default: true }], case_id_prefix: 'STOLEN', login_uri: 'stolen' })).status, 200);
+        const moved = await api('PUT', '/api/clients/1', doc, { addresses: [{ id: 1, title: 'X', address_line_1: 'Elsewhere', is_default: true }] });
+        assert(moved.status === 403 && /super admin/.test(moved.json.message), 'a clinic changing its address is told why it cannot');
+        const renamed = await api('PUT', '/api/clients/1', doc, { case_id_prefix: 'STOLEN', login_uri: 'stolen' });
+        assert(renamed.status === 403 && /VelourCare/.test(renamed.json.message), 'a clinic changing its prefix is told why it cannot');
+        assert.strictEqual((await api('PUT', '/api/clients/1', doc, { phone: clinicBefore.phone, addresses: clinicBefore.addresses, case_id_prefix: clinicBefore.case_id_prefix })).status, 200, 'a form that re-sends unchanged locked fields still saves');
+        // Back-office roles work from the case: no clinic record, and no addresses in the case filters.
+        for (const t of [plannerT, qcT, ppT, await login('lab'), await login('accounts')]) {
+            assert.strictEqual((await api('GET', '/api/clients/1', t)).status, 404, 'back-office role cannot fetch a clinic record');
+        }
+        const plannerClinics = (await api('GET', '/api/cases/filter-options', plannerT)).text;
+        assert(plannerClinics.includes(clinicBefore.name) && !plannerClinics.includes(clinicBefore.addresses[0].address_line_1), 'planner filter lists clinic names without addresses');
+        assert.strictEqual((await api('GET', '/api/clients/1/billable-preview', await login('accounts'))).status, 200, 'accounts keeps the billing preview');
+        assert.strictEqual((await api('GET', '/api/clients/1', coordT)).status, 200, 'coordinator still opens a clinic to create cases');
         await api('PUT', '/api/clients/1/update-account-details', doc, { balance: 0 });
         const clinicAfter = (await api('GET', '/api/clients/1', admin)).json.data;
         for (const k of ['addresses', 'case_id_prefix', 'login_uri', 'balance']) {
