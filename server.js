@@ -4079,7 +4079,9 @@ app.post('/api/cases/:caseId/treatment-plans/:planId/document/import-zip', ...re
     res.json({ success: true, message: 'IPR archive imported successfully', data: { plan_document_data: db.parseJson(planRow.plan_document_json, {}), ipr_chart_file_url: planRow.ipr_chart_file_url, zip_file_url: zipUrl } });
 });
 
-app.post('/api/cases/:caseId/treatment-plans/:planId/document', ...requireCaseAccess('view_all_cases', 'caseId'), needPerm('edit_treatment_plans'), upload.any(), async (req, res) => {
+// A plan document carries one image per slot (stages, summaries, x-rays), far more than the 10 files other forms may send.
+const uploadPlanDocument = multer({ storage, limits: { fileSize: 150 * 1024 * 1024, files: 60 }, fileFilter: upload.fileFilter });
+app.post('/api/cases/:caseId/treatment-plans/:planId/document', ...requireCaseAccess('view_all_cases', 'caseId'), needPerm('edit_treatment_plans'), uploadPlanDocument.any(), async (req, res) => {
     if (!(await validateRequestFiles(req, res))) return;
     const planId = parseInt(req.params.planId, 10);
     const planRow = db.sqlite.prepare('SELECT * FROM treatment_plans WHERE id = ? AND case_id = ?').get(planId, req.caseRow.id);

@@ -287,6 +287,15 @@ const login = async u => (await api('POST', '/api/auth/login', null, { username:
         assert.strictEqual((await api('GET', staffFile, doc)).status, 404, 'clinic cannot download a staff-note file');
         assert.strictEqual((await api('GET', staffFile, admin)).status, 200, 'staff still can');
 
+        // A plan document holds one image per slot, so its save takes more than the usual 10 files.
+        const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
+        const docForm = new FormData();
+        docForm.append('plan_document_data', '{}');
+        for (let i = 0; i < 25; i++) docForm.append('slot_' + i, new Blob([png], { type: 'image/png' }), `slot-${i}.png`);
+        const docSave = await fetch(`${BASE}/api/cases/1/treatment-plans/1/document`, { method: 'POST', headers: { Authorization: `Bearer ${admin}` }, body: docForm });
+        assert.strictEqual(docSave.status, 200, 'plan document saves with 25 images');
+        assert.strictEqual(Object.keys((await docSave.json()).data.plan_document_data.images).length, 25, 'every image slot is kept');
+
         // Restore keeps users linked to their clinics.
         process.env.NODE_ENV = 'development';
         const db = require('../db').createDatabase(':memory:');
