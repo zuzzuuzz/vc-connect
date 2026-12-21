@@ -331,7 +331,7 @@ export default {
       }
       if (pathname.startsWith('/assets/')) {
         const base = pathname.split('/').pop() || '';
-        const noCacheBundle = base === 'forgot-password-By95susP.js' || base === 'index-5EUXN9UG.js' || base === 'vc-portal-runtime.js' || base === 'vc-simulation.js';
+        const noCacheBundle = base === 'forgot-password-By95susP.js' || base === 'index-5EUXN9UG.js' || base === 'view-DS3MYUE6.js' || base === 'vc-portal-runtime.js' || base === 'vc-simulation.js';
         const cacheControl = noCacheBundle
           ? 'no-cache, must-revalidate'
           : (HASHED_ASSET_RE.test(base)
