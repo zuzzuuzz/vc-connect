@@ -248,6 +248,33 @@ const login = async u => (await api('POST', '/api/auth/login', null, { username:
         const sneaky = await api('POST', '/api/chat', doc, { receiver_id: coordId, message: 'see /uploads/sample-treatment-models.zip' });
         assert(!sneaky.json.data.message.includes('/uploads/'), 'a typed file link is stripped');
 
+        // Pen test: guards read the path the way the router does (any letter case), and side routes enforce the same rules as the main ones.
+        assert.strictEqual((await api('PUT', '/api/users/' + plainId, plain, { role: 'admin', role_slug: 'super-admin' })).status, 403, 'a second role field cannot smuggle in super-admin');
+        assert.strictEqual((await api('GET', '/api/chat/rules', plain)).status, 403, 'plain admin is still not a super admin');
+        for (const p of ['/api/Cases/2/comments', '/API/CASES/2/ACTIVITIES', '/api/cases/2/Step-Files']) {
+            assert.strictEqual((await api('GET', p, plannerT)).status, 403, 'closed section stays closed in any letter case: ' + p);
+        }
+        assert.strictEqual((await api('PATCH', '/api/Cases/1/step-files/1/status', plannerT, { status: 'revision-requested' })).status, 403, 'planner cannot move a case through the step-file route');
+        const doomed = (await api('POST', '/api/users', admin, { username: 'doomed', email: 'doomed@example.com', first_name: 'D', last_name: 'U', password: PASS, password_confirmation: PASS, role: 'planner' })).json.data.id;
+        assert.strictEqual((await api('DELETE', '/api/Users/' + doomed, plain)).status, 403, 'delete rule holds in any letter case');
+        assert.strictEqual((await api('DELETE', `/api/users/${doomed}/`, plain)).status, 403, 'delete rule holds with a trailing slash');
+        const clinicBefore = (await api('GET', '/api/clients/1', admin)).json.data;
+        assert.strictEqual((await api('PUT', '/api/clients/1', doc, { addresses: [{ id: 1, title: 'X', address_line_1: 'Elsewhere', is_default: true }], case_id_prefix: 'STOLEN', login_uri: 'stolen' })).status, 200);
+        await api('PUT', '/api/clients/1/update-account-details', doc, { balance: 0 });
+        const clinicAfter = (await api('GET', '/api/clients/1', admin)).json.data;
+        for (const k of ['addresses', 'case_id_prefix', 'login_uri', 'balance']) {
+            assert.deepStrictEqual(clinicAfter[k], clinicBefore[k], 'a clinic cannot change its own ' + k);
+        }
+        const noteForm = new FormData();
+        noteForm.append('content', 'staff only');
+        noteForm.append('is_internal', 'true');
+        noteForm.append('attachments[]', new Blob([Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n')], { type: 'application/pdf' }), 'staff-note.pdf');
+        assert.strictEqual((await fetch(`${BASE}/api/cases/2/comments`, { method: 'POST', headers: { Authorization: `Bearer ${admin}` }, body: noteForm })).status, 201, 'staff note with a file');
+        const staffFile = (await api('GET', '/api/cases/2', admin)).text.match(/\/uploads\/[^"]*staff-note\.pdf/)[0];
+        assert(!(await api('GET', '/api/cases/2', doc)).text.includes('staff-note.pdf'), 'clinic does not see a staff-note file listed');
+        assert.strictEqual((await api('GET', staffFile, doc)).status, 404, 'clinic cannot download a staff-note file');
+        assert.strictEqual((await api('GET', staffFile, admin)).status, 200, 'staff still can');
+
         // Restore keeps users linked to their clinics.
         process.env.NODE_ENV = 'development';
         const db = require('../db').createDatabase(':memory:');

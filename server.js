@@ -670,12 +670,12 @@ app.use((req, res, next) => {
 
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'SAMEORIGIN');
-    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     // shortcut: style-src retains unsafe-inline for precompiled Vue/Bootstrap bundle inline styles, remove when Vue source adopts nonces
     res.setHeader(
         'Content-Security-Policy',
-        "default-src 'self'; base-uri 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'self'; script-src 'self' https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' blob: ws: wss:;"
+        "default-src 'self'; base-uri 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'self'; script-src 'self' https://cdnjs.cloudflare.com/ajax/libs/three.js/; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' blob: ws: wss:;"
     );
 
     if (process.env.NODE_ENV === 'production' && cleanPublicHost && req.headers['x-forwarded-proto'] && req.headers['x-forwarded-proto'] !== 'https') {
@@ -761,7 +761,8 @@ app.use('/api', (req, res, next) => {
             pruneRuntimeState(lastPruneAt);
         }
     }
-    const isSensitiveAuth = req.path === '/auth/login' || req.path === '/auth/forgot-password' || req.path === '/auth/reset-password' || req.path === '/auth/accept-invitation' || req.path.startsWith('/auth/portal/');
+    const authPath = req.path.toLowerCase().replace(/\/+$/, ''); // same matching as the router, or /Auth/Login gets the loose limit
+    const isSensitiveAuth = authPath === '/auth/login' || authPath === '/auth/forgot-password' || authPath === '/auth/reset-password' || authPath === '/auth/accept-invitation' || authPath.startsWith('/auth/portal/');
     const limit = isSensitiveAuth ? RATE_LIMIT_AUTH_MAX : RATE_LIMIT_MAX;
     const key = `${getClientIp(req)}:${isSensitiveAuth ? 'auth' : 'api'}`;
     if (!checkRateLimit(key, limit)) {
@@ -1038,6 +1039,11 @@ const DELETE_RIGHTS = [
     [/^\/api\/client-api-credentials\//, 'delete_api_credentials'],
     [/^\/api\/(users|roles|invoices)\//, null]
 ];
+// Express matches routes ignoring letter case and a trailing slash, so every guard that reads the path must too.
+const guardPath = req => req.path.toLowerCase().replace(/\/+$/, '');
+// A staff-only note is hidden from clinics, so the files attached to it must be hidden with it.
+const isStaffNoteFile = (caseId, diskName) => Boolean(diskName) && Boolean(db.sqlite.prepare('SELECT 1 FROM case_comments WHERE case_id = ? AND is_internal = 1 AND instr(attachments_json, ?) > 0').get(Number(caseId), String(diskName)));
+const isClinicUser = user => ['client', 'sub-client'].includes(getUserRole(user));
 const ADDRESS_LOCKED = 'Shipment addresses can only be changed by the super admin. Please contact VelourCare to update an address.';
 const mayChangeAddress = (user, perm) => Boolean(user?.is_super_admin) || (user?.permissions || []).includes(perm);
 // Who may do what is the super admin's call alone; otherwise an admin could hand themselves any right.
@@ -1063,10 +1069,10 @@ app.use((req, res, next) => {
     }
     // Planners open a case and send it to QC; QC opens it, reads the treatment plan and approves it. The other case sections are closed to them.
     const closedSections = { planner: /^\/api\/cases\/[^/]+\/(comments|activities|treatment-plans|step-files)(\/|$)/, qa: /^\/api\/cases\/[^/]+\/(comments|activities|step-files)(\/|$)/ }[req.user ? getUserRole(req.user) : ''];
-    if (closedSections && closedSections.test(req.path)) {
+    if (closedSections && closedSections.test(guardPath(req))) {
         return res.status(403).json({ success: false, message: 'Forbidden: Your role cannot open this part of a case.' });
     }
-    if (req.method === 'DELETE' && req.user && !mayDelete(req.user, req.path)) {
+    if (req.method === 'DELETE' && req.user && !mayDelete(req.user, guardPath(req))) {
         return res.status(403).json({ success: false, message: 'Forbidden: Only the super admin can delete this.' });
     }
     next();
@@ -1299,8 +1305,8 @@ app.post(['/api/auth/login', '/api/auth/portal/:tenantSlug/login'], async (req, 
         : db.sqlite.prepare('SELECT * FROM users WHERE LOWER(username) = ? OR (email NOT LIKE ? AND LOWER(email) = ?) LIMIT 1').get(lookupName, `${NO_EMAIL_PREFIX}%`, lookupName);
     let user = userRow ? db.mapUserRow(userRow) : null;
 
-    const ipKey = `${req.ip}:${cleanUsername}`;
-    const acctKey = user ? `${req.ip}:uid:${user.id}` : null;
+    const ipKey = `${getClientIp(req)}:${cleanUsername}`;
+    const acctKey = user ? `${getClientIp(req)}:uid:${user.id}` : null;
     const brute = checkBruteForce(ipKey);
     const acctBrute = acctKey ? checkBruteForce(acctKey) : { locked: false };
     if (brute.locked || acctBrute.locked) {
@@ -1765,12 +1771,13 @@ app.get('/api/permissions/:id/role', requirePermission('manage_users_roles'), (r
 function guardSuperAdmin(req, res, next) {
     const body = req.body || {};
     const target = req.params.id ? db.sqlite.prepare('SELECT id, is_super_admin FROM users WHERE id = ?').get(parseInt(req.params.id, 10)) : null;
-    const role = [body.role, body.role_slug, body.role?.slug, body.role?.value].find(v => typeof v === 'string');
+    const roleFields = [body.role, body.role_slug, body.role?.slug, body.role?.value].filter(v => typeof v === 'string');
+    const role = roleFields.includes('super-admin') ? 'super-admin' : roleFields[0];
     if (!req.user.is_super_admin && (target?.is_super_admin || role === 'super-admin')) {
         return res.status(403).json({ success: false, message: 'Only a super administrator may manage super administrator accounts.' });
     }
     const removes = req.method === 'DELETE' || (role !== undefined && role !== 'super-admin')
-        || (req.path.endsWith('/update-status') && String(body.status || '').trim().toLowerCase() !== 'active');
+        || (guardPath(req).endsWith('/update-status') && String(body.status || '').trim().toLowerCase() !== 'active');
     if (target?.is_super_admin && removes) {
         const others = db.sqlite.prepare("SELECT COUNT(*) AS c FROM users WHERE is_super_admin = 1 AND status_value = 'active' AND id != ?").get(target.id).c;
         if (others === 0) return res.status(409).json({ success: false, message: 'Cannot remove the last super administrator.' });
@@ -2786,6 +2793,7 @@ app.get('/api/cases/:id', ...requireCaseAccess('view_all_cases'), (req, res) => 
     }));
     const attachments = {};
     for (const a of db.sqlite.prepare('SELECT * FROM case_attachments WHERE case_id = ? ORDER BY id ASC').all(c.id).map(db.mapAttachmentRow)) {
+        if (isClinicUser(req.user) && isStaffNoteFile(c.id, a.disk_filename)) continue;
         (attachments[(a.file_type || 'other').replace(/-/g, '_')] ||= []).push(a);
     }
     const stepFiles = db.sqlite.prepare('SELECT * FROM step_files WHERE case_id = ? ORDER BY id ASC').all(c.id).map(db.mapStepFileRow);
@@ -3423,7 +3431,7 @@ async function updateStepFileHandler(req, res) {
 app.post('/api/cases/:caseId/step-files/:fileId', ...requireCaseAccess('view_all_cases', 'caseId'), needPerm('edit_step_files'), upload.single('zip_file'), updateStepFileHandler);
 app.put('/api/cases/:caseId/step-files/:fileId', ...requireCaseAccess('view_all_cases', 'caseId'), needPerm('edit_step_files'), upload.single('zip_file'), updateStepFileHandler);
 
-app.patch('/api/cases/:caseId/step-files/:fileId/status', ...requireCaseAccess('view_all_cases', 'caseId'), (req, res) => {
+app.patch('/api/cases/:caseId/step-files/:fileId/status', ...requireCaseAccess('view_all_cases', 'caseId'), needPerm('update_step_file_status'), (req, res) => {
     const role = getUserRole(req.user);
     if (role === 'vendor' || role === 'accounts' || role === 'none') {
         return res.status(403).json({ success: false, message: 'Forbidden: Only clinics, planners, or admins can review step files.' });
@@ -4437,10 +4445,11 @@ async function updateClientHandler(req, res) {
     const companyTitle = body.company_title ? sanitizeText(String(body.company_title)) : existing.company_title;
     const email = body.email ? sanitizeText(String(body.email)) : existing.email;
     const phone = body.phone ? sanitizeText(String(body.phone)) : existing.phone;
-    const prefix = body.case_id_prefix ? sanitizeText(String(body.case_id_prefix).toUpperCase().trim().slice(0, 12)) : existing.case_id_prefix;
+    const staffEdit = ['super-admin', 'admin'].includes(getUserRole(req.user));
+    const prefix = staffEdit && body.case_id_prefix ? sanitizeText(String(body.case_id_prefix).toUpperCase().trim().slice(0, 12)) : existing.case_id_prefix;
     const country = body.country ? sanitizeText(String(body.country)) : existing.country;
-    const lastCaseNum = body.last_case_number !== undefined ? (parseInt(body.last_case_number, 10) || 0) : existing.last_case_number;
-    const loginUri = body.login_uri ? sanitizeText(String(body.login_uri).trim().toLowerCase()) : existing.login_uri;
+    const lastCaseNum = staffEdit && body.last_case_number !== undefined ? (parseInt(body.last_case_number, 10) || 0) : existing.last_case_number;
+    const loginUri = staffEdit && body.login_uri ? sanitizeText(String(body.login_uri).trim().toLowerCase()) : existing.login_uri;
     const extra = db.parseJson(existing.extra_json, {});
     for (const k of ['language', 'timezone', 'business_hours', 'website_url', 'dashboard_url', 'status_webhook_url']) {
         if (body[k] !== undefined && isPlainScalar(body[k])) extra[k] = sanitizeText(String(body[k]));
@@ -4450,7 +4459,8 @@ async function updateClientHandler(req, res) {
     }
     if (typeof body.bio === 'string') extra.bio = sanitizeRichHtml(body.bio); // shown with innerHTML on the profile page
     const existingAddrs = db.parseJson(existing.addresses_json, []);
-    const addrs = rawAddrs !== undefined ? rawAddrs : (Array.isArray(existingAddrs) ? existingAddrs : []);
+    // The profile form re-sends the address list on every save, so a locked user's copy is ignored rather than refused.
+    const addrs = rawAddrs !== undefined && mayChangeAddress(req.user, 'change_shipment_address') ? rawAddrs : (Array.isArray(existingAddrs) ? existingAddrs : []);
     db.sqlite.prepare('UPDATE clients SET name = ?, company_title = ?, email = ?, phone = ?, case_id_prefix = ?, country = ?, last_case_number = ?, login_uri = ?, addresses_json = ?, extra_json = ?, updated_at = ? WHERE id = ?')
         .run(name, companyTitle, email, phone, prefix, country, lastCaseNum, loginUri, JSON.stringify(addrs), JSON.stringify(extra), formatClinicDateTime(), clientId);
     cleanupUploadedFiles(req);
@@ -4556,6 +4566,8 @@ app.put(['/api/clients/:id/update-shipment-addresses', '/api/clients/:id/edit-sh
 
 // Keys that must never be mass-assigned into clients.extra_json, and the entitlement flags which only admins may change.
 const RESERVED_CLIENT_KEYS = new Set(['_method', 'id', 'is_super_admin', 'role_slug', 'role', 'permissions', 'permissions_json', 'password', 'password_hash', 'password_salt', 'client_id', 'is_manufacturing_active', 'is_express_delivery_active', 'is_alphanumeric_case_id_active', 'is_sub_clients_allowed']);
+// Money and integration secrets on a clinic record are set by staff, never by the clinic itself.
+const STAFF_ONLY_CLIENT_KEYS = new Set(['balance', 'currency', 'credit_limit', 'status_webhook_secret', 'status_webhook_url', 'updated_at_obj']);
 function sanitizeClientExtra(v, depth = 0) {
     if (depth > 6) return null;
     if (typeof v === 'string') return sanitizeText(v);
@@ -4574,14 +4586,14 @@ function sanitizeClientExtra(v, depth = 0) {
 const updateClientSectionHandler = (req, res) => {
     const clientId = parseInt(req.params.id, 10);
     if (!canEditClient(req.user, clientId)) return res.status(403).json({ success: false, message: 'Forbidden.' });
-    if (req.path.includes('privacy-restrictions') && !req.user.is_super_admin) return res.status(403).json({ success: false, message: 'Forbidden: Only the super admin can change clinic permissions.' });
+    if (guardPath(req).includes('privacy-restrictions') && !req.user.is_super_admin) return res.status(403).json({ success: false, message: 'Forbidden: Only the super admin can change clinic permissions.' });
     const existing = db.sqlite.prepare('SELECT * FROM clients WHERE id = ?').get(clientId);
     if (!existing) return res.status(404).json({ success: false, message: 'Client not found' });
     const body = req.body || {};
     const isAdmin = ['super-admin', 'admin'].includes(getUserRole(req.user));
     const extra = db.parseJson(existing.extra_json, {});
     for (const [k, v] of Object.entries(body)) {
-        if (RESERVED_CLIENT_KEYS.has(k)) continue;
+        if (RESERVED_CLIENT_KEYS.has(k) || (!isAdmin && STAFF_ONLY_CLIENT_KEYS.has(k))) continue;
         extra[k] = sanitizeClientExtra(v);
     }
     if (JSON.stringify(extra).length > 65536) {
@@ -5970,7 +5982,7 @@ app.get(['/uploads/:filename', '/storage/uploads/:filename'], (req, res) => {
 
     if (ownership) {
         const caseRow = db.sqlite.prepare('SELECT * FROM cases WHERE id = ? AND is_archived = 0').get(ownership.case_id);
-        if (!caseRow || !canAccessCase(req.user, db.mapCaseRow(caseRow), 'view_all_cases')) {
+        if (!caseRow || !canAccessCase(req.user, db.mapCaseRow(caseRow), 'view_all_cases') || (isClinicUser(req.user) && isStaffNoteFile(caseRow.id, safeName))) {
             return res.status(404).json({ message: 'File not found.' });
         }
     } else if (!isSampleAsset) {
