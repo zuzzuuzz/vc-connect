@@ -319,6 +319,11 @@ const login = async u => (await api('POST', '/api/auth/login', null, { username:
         assert(polls.every(r => r.status === 200), 'polling is not cut off at the normal request limit');
         assert.strictEqual((await api('GET', '/api/notifications/unread-counts', admin)).status, 200, 'and it leaves the normal allowance alone');
 
+        // QC has a real dashboard (the planner's), and the patched dashboard file is never served from a stale cache.
+        const dashFile = await fetch(`${BASE}/assets/index-DSUwJ5hT.js?v=2`);
+        assert(/no-cache/.test(dashFile.headers.get('cache-control') || ''), 'dashboard file is revalidated');
+        assert((await dashFile.text()).includes('i==="planner"||i==="qa"?wl'), 'QC is given the working dashboard');
+
         // Restore keeps users linked to their clinics.
         process.env.NODE_ENV = 'development';
         const db = require('../db').createDatabase(':memory:');

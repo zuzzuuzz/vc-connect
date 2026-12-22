@@ -6080,7 +6080,7 @@ if (!isCloudflare) {
         dotfiles: 'allow',
         setHeaders: (res, filePath) => {
             const base = path.basename(filePath);
-            if (base === 'forgot-password-By95susP.js' || base === 'index-5EUXN9UG.js' || base === 'view-DS3MYUE6.js' || base === 'vc-portal-runtime.js' || base === 'vc-simulation.js') {
+            if (base === 'forgot-password-By95susP.js' || base === 'index-5EUXN9UG.js' || base === 'view-DS3MYUE6.js' || base === 'index-DSUwJ5hT.js' || base === 'vc-portal-runtime.js' || base === 'vc-simulation.js') {
                 res.setHeader('Cache-Control', 'no-cache, must-revalidate');
             } else if (/[.-][A-Za-z0-9_-]{8}\.(?:js|mjs|css|png|jpe?g|gif|svg|ico|webp|woff2?)$/i.test(base)) {
                 res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
