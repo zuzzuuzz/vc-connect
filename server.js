@@ -763,8 +763,11 @@ app.use('/api', (req, res, next) => {
     }
     const authPath = req.path.toLowerCase().replace(/\/+$/, ''); // same matching as the router, or /Auth/Login gets the loose limit
     const isSensitiveAuth = authPath === '/auth/login' || authPath === '/auth/forgot-password' || authPath === '/auth/reset-password' || authPath === '/auth/accept-invitation' || authPath.startsWith('/auth/portal/');
-    const limit = isSensitiveAuth ? RATE_LIMIT_AUTH_MAX : RATE_LIMIT_MAX;
-    const key = `${getClientIp(req)}:${isSensitiveAuth ? 'auth' : 'api'}`;
+    // The page's own background polling is counted apart, with more room: a whole office shares one address,
+    // and their open tabs must not use up the allowance for the requests people actually make.
+    const isPoll = req.method === 'GET' && ['/notifications/poll', '/chat/poll', '/chat/access'].includes(authPath);
+    const limit = isSensitiveAuth ? RATE_LIMIT_AUTH_MAX : isPoll ? RATE_LIMIT_MAX * 4 : RATE_LIMIT_MAX;
+    const key = `${getClientIp(req)}:${isSensitiveAuth ? 'auth' : isPoll ? 'poll' : 'api'}`;
     if (!checkRateLimit(key, limit)) {
         return res.status(429).json({ success: false, message: 'Too many requests. Please slow down and try again shortly.' });
     }
@@ -2779,6 +2782,7 @@ app.post('/api/cases/store-in-pipeline', requirePermission('create_cases', 'Forb
         });
 
         db.insertAuditLog({ user: req.user, action: 'CREATE_CASE', resourceType: 'case', resourceId: created.id, details: `Created case ${created.case_id}`, ip: req.ip });
+        if (!created.isDraftCase) notifyCase(req, created.id, 'case_lifecycle', `New case from ${req.user.name}`);
         res.json({ success: true, message: 'Case registered successfully', data: created });
     } catch (e) {
         cleanupUploadedFiles(req);
@@ -2917,8 +2921,10 @@ function notifyCase(req, caseId, category, title, { staffOnly = false } = {}) {
         const c = db.sqlite.prepare('SELECT id, case_id, patient_name, doctor_id, created_by, uploader_id, clinical_json FROM cases WHERE id = ?').get(Number(caseId));
         if (!c) return;
         const plannerId = Number(db.parseJson(c.clinical_json, {}).planner_id || 0);
-        const staff = plannerId ? [plannerId]
-            : db.sqlite.prepare("SELECT id FROM users WHERE role_slug IN ('planner', 'case-coordinator', 'qa', 'post-processing') AND status_value = 'active'").all().map(u => u.id);
+        // The front office (super admin, admin, coordinator) always hears; planners and QC cannot open the discussion, so comments skip them.
+        const closedOut = category === 'case_discussion' ? ['planner', 'qa'] : [];
+        const staff = db.sqlite.prepare("SELECT id, role_slug FROM users WHERE status_value = 'active' AND (role_slug IN ('super-admin', 'admin', 'case-coordinator') OR id = ? OR (? = 0 AND role_slug IN ('planner', 'qa', 'post-processing')))")
+            .all(plannerId, plannerId).filter(u => !closedOut.includes(u.role_slug)).map(u => u.id);
         const clinic = staffOnly ? [] : db.sqlite.prepare("SELECT id FROM users WHERE id IN (?, ?, ?) AND role_slug IN ('client', 'sub-client')").all(c.doctor_id, c.created_by, c.uploader_id).map(u => u.id);
         notifyUsers([...staff, ...clinic].filter(id => Number(id) !== Number(req.user.id)), category, title, `Case ${c.case_id} · ${c.patient_name}`, `/cases/${c.id}/view`);
     } catch (e) {
@@ -3247,6 +3253,7 @@ function updateDraftHandler(req, res) {
         if (typeof body[field] === 'string') db.sqlite.prepare(`UPDATE cases SET ${col} = ? WHERE id = ?`).run(sanitizeText(body[field]), found.id);
     }
     const updated = db.mapCaseRow(db.sqlite.prepare('SELECT * FROM cases WHERE id = ?').get(found.id));
+    if (found.isDraftCase && !nextDraft) notifyCase(req, found.id, 'case_lifecycle', `New case from ${req.user.name}`);
     res.json({ success: true, message: submitFinal ? 'Case submitted successfully' : 'Draft updated successfully', data: updated });
 }
 
@@ -3853,6 +3860,10 @@ app.get('/api/chat/:id', requireAuth, (req, res) => {
         WHERE (sender_id = ? AND receiver_id = ?) OR (sender_id = ? AND receiver_id = ?)
         ORDER BY id ASC
     `).all(req.user.id, peerId, peerId, req.user.id).map(chatMsg);
+    // Opening the thread is reading it: the page never calls mark-as-read, so the unread counts would otherwise never drop.
+    db.sqlite.prepare('UPDATE chat_messages SET is_read = 1 WHERE sender_id = ? AND receiver_id = ? AND is_read = 0').run(peerId, req.user.id);
+    const peer = db.sqlite.prepare('SELECT name FROM users WHERE id = ?').get(peerId);
+    if (peer) db.sqlite.prepare("UPDATE notifications SET is_read = 1 WHERE user_id = ? AND category = 'chat' AND is_read = 0 AND title = ?").run(req.user.id, `New message from ${peer.name}`);
     res.json({ data: msgs });
 });
 
@@ -3889,17 +3900,29 @@ app.post('/api/chat/:id/mark-as-read', requireAuth, (req, res) => {
 
 // The bell reads category, read_at and action_destination; tabs group categories as the frontend does.
 const NOTIFICATION_TABS = { case_lifecycle: ['case_lifecycle', 'case_discussion'], messages: ['chat'], alerts: ['administrative_alert', 'alerts'] };
+const notificationRow = r => ({
+    id: r.id, category: r.category === 'alerts' ? 'administrative_alert' : r.category, title: r.title, message: r.message,
+    created_at: r.created_at, read_at: r.is_read ? r.created_at : null,
+    action_type: r.action_destination ? 'route_redirect' : null, action_destination: r.action_destination || null
+});
+// The page asks every few seconds: unread notifications newer than the last one it has seen, and how many chat messages wait.
+// A first call (after < 0) only returns the newest id, so old notifications are not replayed as pop-ups on every page load.
+app.get('/api/notifications/poll', requireAuth, (req, res) => {
+    const after = parseInt(req.query.after, 10);
+    const lastId = db.sqlite.prepare('SELECT COALESCE(MAX(id), 0) AS id FROM notifications WHERE user_id = ?').get(req.user.id).id;
+    const data = Number.isFinite(after) && after >= 0
+        ? db.sqlite.prepare('SELECT * FROM notifications WHERE user_id = ? AND id > ? AND is_read = 0 ORDER BY id ASC LIMIT 20').all(req.user.id, after).map(notificationRow)
+        : [];
+    const chatUnread = chatAllowedRoles(req.user).length === 0 ? 0 : db.sqlite.prepare('SELECT COUNT(*) AS cnt FROM chat_messages WHERE receiver_id = ? AND is_read = 0').get(req.user.id).cnt;
+    res.json({ data, last_id: lastId, chat_unread: chatUnread });
+});
 app.get('/api/notifications', requireAuth, (req, res) => {
     const { page, perPage, offset } = paginateParams({ page: req.query.page, per_page: req.query.perPage || req.query.per_page || 15 });
     const cats = NOTIFICATION_TABS[String(req.query.tab || '')];
     const where = `user_id = ?${cats ? ` AND category IN (${cats.map(() => '?').join(', ')})` : ''}`;
     const params = [req.user.id, ...(cats || [])];
     const total = db.sqlite.prepare(`SELECT COUNT(*) AS cnt FROM notifications WHERE ${where}`).get(...params).cnt;
-    const data = db.sqlite.prepare(`SELECT * FROM notifications WHERE ${where} ORDER BY id DESC LIMIT ? OFFSET ?`).all(...params, perPage, offset).map(r => ({
-        id: r.id, category: r.category === 'alerts' ? 'administrative_alert' : r.category, title: r.title, message: r.message,
-        created_at: r.created_at, read_at: r.is_read ? r.created_at : null,
-        action_type: r.action_destination ? 'route_redirect' : null, action_destination: r.action_destination || null
-    }));
+    const data = db.sqlite.prepare(`SELECT * FROM notifications WHERE ${where} ORDER BY id DESC LIMIT ? OFFSET ?`).all(...params, perPage, offset).map(notificationRow);
     res.json({ data, meta: { current_page: page, last_page: Math.max(1, Math.ceil(total / perPage)), per_page: perPage, total } });
 });
 

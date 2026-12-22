@@ -37,6 +37,26 @@
                         if (msg.event !== 'pusher:subscribe' || !channel) return;
                         emit('pusher_internal:subscription_succeeded', channel, channel.indexOf('presence-') === 0 ? { presence: { count: 0, ids: [], hash: {} } } : {});
                         if (channel === 'presence-chat-presence') mockWs.presenceChannel = channel;
+                        // The user's own channel: every 5 seconds ask for notifications newer than the last one seen and hand each over as the
+                        // event the app already listens for (it shows a pop-up and raises the bell count). Also keeps the chat icon's count current.
+                        // shortcut: polling, a few seconds late and one request per open tab; move to a real socket if many staff share one office address.
+                        if (channel.indexOf('private-App.Models.User.') === 0 && !mockWs.notifyTimer) {
+                            var seen = -1;
+                            var askNotifications = function () {
+                                if (document.hidden || mockWs.readyState !== 1) return;
+                                fetch('/api/notifications/poll?after=' + seen, { credentials: 'include', headers: { Accept: 'application/json' } })
+                                    .then(function (res) { return res.ok ? res.json() : null; })
+                                    .then(function (j) {
+                                        if (!j) return;
+                                        (j.data || []).forEach(function (n) { emit('NotificationReceived', channel, n); });
+                                        seen = Math.max(seen, j.last_id);
+                                        chatUnread = j.chat_unread || 0;
+                                        showChatUnread();
+                                    }).catch(function () {});
+                            };
+                            mockWs.notifyTimer = setInterval(askNotifications, 5000);
+                            askNotifications();
+                        }
                         if (channel.indexOf('private-chat.') !== 0 || mockWs.chatTimer) return;
                         var after = -1, online = {}, typing = {};
                         var diff = function (prev, ids, onAdd, onRemove) {
@@ -66,6 +86,7 @@
                     },
                     close: function () {
                         clearInterval(this.chatTimer);
+                        clearInterval(this.notifyTimer);
                         this.readyState = 3;
                         if (this.onclose) this.onclose({ code: 1000, reason: 'Normal closure', wasClean: true });
                     },
@@ -336,6 +357,23 @@
         });
     }
 
+    // Unread chat messages as a count on the chat icon.
+    var chatUnread = 0;
+    function showChatUnread() {
+        var link = document.querySelector('.vc-chat-link');
+        if (!link) return;
+        var badge = link.querySelector('.vc-chat-count');
+        if (!chatUnread) { if (badge) badge.remove(); return; }
+        if (!badge) {
+            badge = document.createElement('span');
+            badge.className = 'vc-chat-count position-absolute topbar-badge fs-10 translate-middle badge rounded-pill bg-danger';
+            link.classList.add('position-relative');
+            link.appendChild(badge);
+        }
+        var text = chatUnread > 99 ? '99+' : String(chatUnread);
+        if (badge.textContent !== text) badge.textContent = text;
+        link.setAttribute('aria-label', 'Messages, ' + text + ' unread');
+    }
     function chatExtras() {
         if (onAuthPage()) { chatAccess = null; return; }
         if (!chatAccess) { askChatAccess(); return; }
@@ -349,6 +387,7 @@
             link.onclick = function () { goTo('/messages'); };
             var holder = bell.closest('.dropdown') || bell;
             holder.parentNode.insertBefore(link, holder);
+            showChatUnread();
         }
         if (location.pathname === '/api-documentation' && !chatAccess.api_docs) { goTo('/dashboard'); return; }
         // Roles the app has no dashboard for land on an empty "contact an administrator" page; send them to their cases instead.

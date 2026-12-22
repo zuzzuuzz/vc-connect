@@ -296,6 +296,29 @@ const login = async u => (await api('POST', '/api/auth/login', null, { username:
         assert.strictEqual(docSave.status, 200, 'plan document saves with 25 images');
         assert.strictEqual(Object.keys((await docSave.json()).data.plan_document_data.images).length, 25, 'every image slot is kept');
 
+        // Live notifications: the page polls for what is newer than the last id it saw; a doctor's comment, new case and chat message all arrive.
+        const pollNew = async (t, after) => (await api('GET', '/api/notifications/poll?after=' + after, t)).json;
+        const adminSeen = (await pollNew(admin, -1)).last_id, plannerSeen = (await pollNew(plannerT, -1)).last_id;
+        assert.deepStrictEqual((await pollNew(admin, -1)).data, [], 'a first poll replays nothing');
+        assert.strictEqual((await api('POST', '/api/cases/2/comments', doc, { content: 'question from the clinic' })).status, 201);
+        const caseForm = new FormData();
+        for (const [k, v] of Object.entries({ patient_first_name: 'Nina', patient_last_name: 'Newcase', patient_name: 'Nina Newcase', patient_gender: 'Female', case_category: 'New Case', case_category_type: 'Aligners', client_id: '1', is_draft_case: 'No' })) caseForm.append(k, v);
+        assert.strictEqual((await fetch(`${BASE}/api/cases/store-in-pipeline`, { method: 'POST', headers: { Authorization: `Bearer ${doc}` }, body: caseForm })).status, 200, 'doctor creates a case');
+        assert.strictEqual((await api('POST', '/api/chat', doc, { receiver_id: 1, message: 'hello office' })).status, 200);
+        const adminNews = await pollNew(admin, adminSeen);
+        const titles = adminNews.data.map(n => n.title).join(' | ');
+        assert(/New comment from/.test(titles) && /New case from/.test(titles) && /New message from/.test(titles), 'super admin hears of the comment, the case and the message: ' + titles);
+        assert(adminNews.chat_unread >= 1, 'unread chat is counted for the chat icon');
+        assert(!(await pollNew(plannerT, plannerSeen)).data.some(n => n.category === 'case_discussion'), 'planner is not told about a discussion it cannot open');
+        assert.strictEqual((await api('GET', '/api/chat/2', admin)).status, 200);
+        const afterRead = await pollNew(admin, adminSeen);
+        assert(afterRead.chat_unread === 0 && !afterRead.data.some(n => n.category === 'chat'), 'opening the thread clears the chat count and its bell entry');
+
+        // Background polling has its own allowance: more polls than the normal per-minute limit are still answered.
+        const polls = await Promise.all(Array.from({ length: 320 }, () => api('GET', '/api/notifications/poll?after=-1', admin)));
+        assert(polls.every(r => r.status === 200), 'polling is not cut off at the normal request limit');
+        assert.strictEqual((await api('GET', '/api/notifications/unread-counts', admin)).status, 200, 'and it leaves the normal allowance alone');
+
         // Restore keeps users linked to their clinics.
         process.env.NODE_ENV = 'development';
         const db = require('../db').createDatabase(':memory:');
