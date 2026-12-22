@@ -403,15 +403,28 @@
     function leaveClosedCase(xhr, url) {
         var m = String(url).match(/\/api\/cases\/(\d+)(\?|$)/);
         if (m) xhr.addEventListener('load', function () {
-            if ((xhr.status === 403 || xhr.status === 404) && location.pathname.indexOf('/cases/' + m[1] + '/') === 0) goTo('/cases');
+            if ((xhr.status === 403 || xhr.status === 404) && location.pathname.indexOf('/cases/' + m[1] + '/') === 0) {
+                // After a hand-over the page reloads a case this role no longer holds and would call that a failure.
+                if (Date.now() - handedOverAt < 15000) fixToast('Status updated. The case has moved to the next team.', true);
+                goTo('/cases');
+            }
         });
     }
     // The page only says "failed" when a status change is refused; put the server's reason into that message.
+    var handedOverAt = 0;
+    function fixToast(text, good) {
+        var tries = 0, timer = setInterval(function () {
+            var t = document.querySelector('.swal2-toast .swal2-title');
+            if (t && t.textContent !== text) { t.textContent = text; var i = good && document.querySelector('.swal2-toast .swal2-icon'); if (i) i.style.display = 'none'; }
+            if (++tries > 20) clearInterval(timer);
+        }, 100);
+    }
     function sayWhyRefused(xhr) {
         xhr.addEventListener('load', function () {
+            if (xhr.status >= 200 && xhr.status < 300) handedOverAt = Date.now();
             if (xhr.status !== 409 && xhr.status !== 403) return;
             var why; try { why = (typeof xhr.response === 'string' ? JSON.parse(xhr.response) : xhr.response).message; } catch (e) {}
-            if (why) setTimeout(function () { var t = document.querySelector('.swal2-toast .swal2-title'); if (t) t.textContent = why; }, 150);
+            if (why) fixToast(why);
         });
     }
     function chatExtras() {
