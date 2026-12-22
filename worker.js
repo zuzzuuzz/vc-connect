@@ -427,8 +427,8 @@ export default {
         prepared.push(file);
       }
 
-      const uploadedMeta = [];
-      for (const file of prepared) {
+      // All files go to storage at the same time: one wait instead of one per file.
+      const uploadedMeta = await Promise.all(prepared.map(async file => {
         const safeOrig = sanitizeFileName(file.name);
         const randomHex = globalThis.crypto.randomUUID().replace(/-/g, '');
         const diskFilename = `${Date.now()}-${randomHex}-${safeOrig}`;
@@ -437,13 +437,8 @@ export default {
           httpMetadata: { contentType: mimeType },
           customMetadata: { originalName: safeOrig }
         });
-        uploadedMeta.push({
-          diskFilename,
-          safeOrig,
-          size: file.size,
-          mimeType
-        });
-      }
+        return { diskFilename, safeOrig, size: file.size, mimeType };
+      }));
 
       const commitHeaders = new Headers(forwardHeaders);
       commitHeaders.set('Content-Type', 'application/json');

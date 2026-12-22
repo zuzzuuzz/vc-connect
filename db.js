@@ -127,8 +127,8 @@ const ROLE_DEFAULT_PERMS = {
     'case-coordinator': ['view_cases', 'create_cases', 'update_cases_details', 'change_case_planner', 'can_comment_to_client', 'poke_case_members', 'view_case_activities', 'view_treatment_plans'],
     // Planners open a case and hand it to QC. Nothing else.
     'planner': ['view_cases', 'change_case_status'],
-    // QC opens a case that has reached QC, reads its treatment plan, and marks it ready for manufacturing. Nothing else.
-    'qa': ['view_cases', 'change_case_status', 'view_treatment_plans'],
+    // QC checks the planner's work, then prepares the treatment plan (IPR chart, simulation link) and sends it to the doctor.
+    'qa': ['view_cases', 'change_case_status', 'view_treatment_plans', 'create_treatment_plans', 'edit_treatment_plans'],
     'post-processing': ['view_cases', 'change_case_status', 'can_comment_to_client', 'poke_case_members', 'view_case_activities', 'view_treatment_plans', 'create_treatment_plans', 'edit_treatment_plans', 'view_treatment_plan_reviews', 'view_step_files', 'create_step_files', 'edit_step_files'],
     // Doctors manage the sub clients of their own clinic; the clinic list itself is staff-only.
     'client': ['view_sub_clients', 'create_sub_clients', 'edit_sub_clients', 'change_sub_clients_status', 'can_have_sub_clients', 'view_cases', 'create_cases', 'update_cases_details', 'update_patient_details', 'delete_draft_cases', 'view_treatment_plans', 'evaluate_treatment_plans', 'view_step_files', 'update_step_file_status', 'view_manufacturing', 'view_manufacturing_comments', 'view_invoices', 'pay_invoices'],
@@ -1643,6 +1643,16 @@ function createDatabase(customPath = null, options = {}) {
                 setPerms('users', u.id, u.role_slug === 'planner' ? ROLE_DEFAULT_PERMS.planner : noAddress(u.permissions_json));
             }
             sqlite.prepare("INSERT OR REPLACE INTO portal_settings (key, value_json) VALUES ('r3_roles_v3', '\"1\"')").run();
+        });
+    }
+
+    // QC now prepares the treatment plan for the doctor, so existing QC logins get the two plan rights.
+    if (!sqlite.prepare("SELECT value_json FROM portal_settings WHERE key = 'r4_qc_plans_v1'").get()) {
+        runTransaction(() => {
+            const add = json => JSON.stringify(Array.from(new Set([...parseJson(json, []), 'create_treatment_plans', 'edit_treatment_plans'])));
+            for (const r of sqlite.prepare("SELECT id, permissions_json FROM roles WHERE name = 'qa'").all()) sqlite.prepare('UPDATE roles SET permissions_json = ? WHERE id = ?').run(add(r.permissions_json), r.id);
+            for (const u of sqlite.prepare("SELECT id, permissions_json FROM users WHERE role_slug = 'qa'").all()) sqlite.prepare('UPDATE users SET permissions_json = ? WHERE id = ?').run(add(u.permissions_json), u.id);
+            sqlite.prepare("INSERT OR REPLACE INTO portal_settings (key, value_json) VALUES ('r4_qc_plans_v1', '\"1\"')").run();
         });
     }
 

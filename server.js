@@ -590,7 +590,8 @@ async function validateRequestFiles(req, res) {
         }
     }
     if (isCloudflare && files.length > 0) {
-        for (const f of files) {
+        // All files go to storage at the same time: one wait instead of one per file.
+        await Promise.all(files.map(async f => {
             const buf = fs.readFileSync(f.path);
             try { fs.unlinkSync(f.path); } catch (e) {}
             const mime = f.mimetype || 'application/octet-stream';
@@ -606,7 +607,7 @@ async function validateRequestFiles(req, res) {
             } else if (typeof db.storeFileBlob === 'function') {
                 db.storeFileBlob(f.filename, buf, mime);
             }
-        }
+        }));
     }
     return true;
 }
@@ -916,14 +917,20 @@ function canAccessCase(user, caseRow, action = 'view_all_cases') {
     if (!user || !caseRow || caseRow.is_archived) return false;
     const role = getUserRole(user);
     if (role === 'accounts' || role === 'none') return false;
-    if (role === 'post-processing' && !POST_PROCESSING_STATUSES.includes(caseRow.status?.value || caseRow.status_value)) return false;
-    if (role === 'qa' && (PRE_QC_STATUSES.includes(caseRow.status?.value || caseRow.status_value) || (Number(caseRow.qa_id || 0) !== Number(user.id) && !(isOnlyQc(user) && !caseRow.qa_id)))) return false;
+    const st = caseRow.status?.value || caseRow.status_value;
+    if (role === 'planner' && (Number(caseRow.planner_id || 0) !== Number(user.id) || !PLANNER_STATUSES.includes(st))) return false;
+    if (role === 'post-processing' && !POST_PROCESSING_STATUSES.includes(st)) return false;
+    if (role === 'qa' && (!QC_STATUSES.includes(st) || (Number(caseRow.qa_id || 0) !== Number(user.id) && !(isOnlyQc(user) && !caseRow.qa_id)))) return false;
     return canUser(user, action, caseRow);
 }
-// QC sees nothing until the planner has marked the case ready for QC.
-const PRE_QC_STATUSES = ['draft', 'newly-created', 'awaiting-doc-input', 'clinical-review', 'in-planning', 'plan-needs-correction'];
-// Post-processing sees a case from the moment QC marks it ready for manufacturing until the package is delivered.
-const POST_PROCESSING_STATUSES = ['start-manufacturing', 'in-manufacturing', 'ready-to-ship', 'ready-for-shipment', 'package-in-transit'];
+// Each back-office role holds a case only for its own stage, then it leaves their list:
+// the assigned planner until "Plan Ready For QC" (and again when the doctor asks for changes),
+// QC until the plan is sent to the doctor ("Review Treatment Plan"), post-processing from the doctor's approval until the package is delivered.
+const PLANNER_STATUSES = ['newly-created', 'awaiting-doc-input', 'clinical-review', 'in-planning', 'plan-needs-correction', 'in-modification', 'needs-revision'];
+const QC_STATUSES = ['check-plan-quality', 'plan-qa-cleared', 'treatment-plan-uploaded'];
+// Hand-overs inside the team: the doctor's page shows all of these as "In Planning", so the doctor is not notified of them either.
+const INTERNAL_STATUSES = ['check-plan-quality', 'plan-needs-correction', 'plan-qa-cleared', 'treatment-plan-uploaded'];
+const POST_PROCESSING_STATUSES = ['plan-approved', 'plan-step-files-needed', 'plan-step-files-ready', 'steps-revision-requested', 'start-manufacturing', 'in-manufacturing', 'ready-to-ship', 'ready-for-shipment', 'package-in-transit'];
 function isOnlyQc(user) {
     return db.sqlite.prepare("SELECT COUNT(*) AS cnt FROM users WHERE role_slug = 'qa' AND status_value = 'active' AND id != ?").get(Number(user.id)).cnt === 0;
 }
@@ -1197,13 +1204,16 @@ function buildCaseScopeSql(user, { alias = '', applyMyCasesOnly = false } = {}) 
             clauses.push(`(${pfx}created_by = ? OR ${pfx}uploader_id = ? OR ${pfx}doctor_id = ?)`);
             params.push(uid, uid, uid);
         }
+    } else if (role === 'planner') {
+        clauses.push(`json_extract(${pfx}clinical_json, '$.planner_id') = ?`, `${pfx}status_value IN (${sqlList(PLANNER_STATUSES)})`);
+        params.push(Number(user.id));
     } else if (role === 'qa') {
         const mine = `json_extract(${pfx}clinical_json, '$.qa_id')`;
         clauses.push(isOnlyQc(user) ? `(${mine} = ? OR ${mine} IS NULL)` : `${mine} = ?`);
-        clauses.push(`${pfx}status_value NOT IN (${PRE_QC_STATUSES.map(v => `'${v}'`).join(', ')})`);
+        clauses.push(`${pfx}status_value IN (${sqlList(QC_STATUSES)})`);
         params.push(Number(user.id));
     } else if (role === 'post-processing') {
-        clauses.push(`${pfx}status_value IN (${POST_PROCESSING_STATUSES.map(v => `'${v}'`).join(', ')})`);
+        clauses.push(`${pfx}status_value IN (${sqlList(POST_PROCESSING_STATUSES)})`);
     } else if (role === 'vendor') {
         clauses.push(`(${pfx}status_value IN (${VENDOR_VISIBLE_STATUSES.map(v => `'${v}'`).join(', ')}) OR ${pfx}vendor_id = ?)`);
         params.push(Number(user.id));
@@ -1391,12 +1401,25 @@ app.post(['/api/auth/login', '/api/auth/portal/:tenantSlug/login'], async (req, 
         data: {
             user: {
                 ...serializeUser(user),
+                ...unreadForUser(user.id),
                 status: statusStr
             },
             token: sessionToken
         }
     });
 });
+
+// The page reads the bell's number from the signed-in user, so unread notifications show from the first page load.
+function unreadSummary(userId) {
+    const by = { chat: 0, case_lifecycle: 0, case_discussion: 0, administrative_alert: 0 };
+    for (const r of db.sqlite.prepare('SELECT category, COUNT(*) AS cnt FROM notifications WHERE user_id = ? AND is_read = 0 GROUP BY category').all(userId)) {
+        const key = r.category === 'alerts' ? 'administrative_alert' : r.category;
+        by[key] = (by[key] || 0) + r.cnt;
+    }
+    const total = Object.values(by).reduce((a, b) => a + b, 0);
+    return { total, by_category: by, by_tab: { all: total, case_lifecycle: by.case_lifecycle + by.case_discussion, messages: by.chat, alerts: by.administrative_alert } };
+}
+const unreadForUser = userId => { const u = unreadSummary(userId); return { unread_counts: u.by_category, unread_notifications_count: u.total, unread_tab_counts: u.by_tab }; };
 
 app.get('/api/auth/verify', (req, res) => {
     if (!req.user) return res.status(401).json({ message: 'Unauthenticated.' });
@@ -1407,6 +1430,7 @@ app.get('/api/auth/verify', (req, res) => {
         data: {
             user: {
                 ...serializeUser(req.user),
+                ...unreadForUser(req.user.id),
                 status: statusStr
             }
         }
@@ -2280,6 +2304,8 @@ app.get('/api/dashboard/statistics', requireAuth, (req, res) => {
     }
     caseCounts.available_years = Array.from(yearsSet).sort((a, b) => b - a);
     caseCounts.in_planning_only = caseCounts.in_planning;
+    // QC's dashboard card reuses the first two rows: waiting for QC, and cleared while the plan is being prepared.
+    if (role === 'qa') Object.assign(caseCounts, { tp_new: statusTally['check-plan-quality'] || 0, tp_in_planning: (statusTally['plan-qa-cleared'] || 0) + (statusTally['treatment-plan-uploaded'] || 0), tp_in_modification: 0 });
     // The dashboard donut (Case Status Overview) reads this; without it the chart is always empty.
     const DOT_COLORS = ['primary', 'info', 'warning', 'success', 'secondary', 'danger'];
     caseCounts.status_breakdown = Object.keys(statusTally).filter(Boolean).map((value, i) => ({ value, label: CASE_STATUS_MAP[value] || value, count: statusTally[value], color: DOT_COLORS[i % DOT_COLORS.length] }));
@@ -2385,10 +2411,7 @@ function getCasesFilterOptionsPayload(user) {
         'package-delivered': 'Package Delivered',
         'completed': 'Completed'
     };
-    const CLIENT_CHANGEABLE_STATUSES = {
-        'start-manufacturing': 'Ready For Manufacturing',
-        'steps-revision-requested': 'Steps Revision Requested'
-    };
+    const CLIENT_CHANGEABLE_STATUSES = {}; // doctors act on the plan (approve / ask for changes), not on the status
     const changeableStatuses = ['super-admin', 'admin'].includes(role)
         ? CASE_STATUS_LABELS
         : (role !== 'vendor' && roleStatuses(user) ? Object.fromEntries(roleStatuses(user).map(v => [v, CASE_STATUS_MAP[v]]))
@@ -2918,13 +2941,15 @@ function notifyUsers(userIds, category, title, message, destination) {
 // (all planners and coordinators while none is assigned). Never the person who did it; staffOnly keeps the clinic out.
 function notifyCase(req, caseId, category, title, { staffOnly = false } = {}) {
     try {
-        const c = db.sqlite.prepare('SELECT id, case_id, patient_name, doctor_id, created_by, uploader_id, clinical_json FROM cases WHERE id = ?').get(Number(caseId));
-        if (!c) return;
-        const plannerId = Number(db.parseJson(c.clinical_json, {}).planner_id || 0);
-        // The front office (super admin, admin, coordinator) always hears; planners and QC cannot open the discussion, so comments skip them.
+        const row = db.sqlite.prepare('SELECT * FROM cases WHERE id = ?').get(Number(caseId));
+        if (!row) return;
+        const c = db.mapCaseRow(row);
+        // The front office (super admin, admin, coordinator) always hears. Planner, QC and post-processing hear only while
+        // the case is theirs to open; planners and QC cannot open the discussion, so comments skip them.
         const closedOut = category === 'case_discussion' ? ['planner', 'qa'] : [];
-        const staff = db.sqlite.prepare("SELECT id, role_slug FROM users WHERE status_value = 'active' AND (role_slug IN ('super-admin', 'admin', 'case-coordinator') OR id = ? OR (? = 0 AND role_slug IN ('planner', 'qa', 'post-processing')))")
-            .all(plannerId, plannerId).filter(u => !closedOut.includes(u.role_slug)).map(u => u.id);
+        const staff = db.sqlite.prepare("SELECT * FROM users WHERE status_value = 'active' AND role_slug IN ('super-admin', 'admin', 'case-coordinator', 'planner', 'qa', 'post-processing')").all()
+            .filter(u => !closedOut.includes(u.role_slug) && (['super-admin', 'admin', 'case-coordinator'].includes(u.role_slug) || canAccessCase(db.mapUserRow(u), c)))
+            .map(u => u.id);
         const clinic = staffOnly ? [] : db.sqlite.prepare("SELECT id FROM users WHERE id IN (?, ?, ?) AND role_slug IN ('client', 'sub-client')").all(c.doctor_id, c.created_by, c.uploader_id).map(u => u.id);
         notifyUsers([...staff, ...clinic].filter(id => Number(id) !== Number(req.user.id)), category, title, `Case ${c.case_id} · ${c.patient_name}`, `/cases/${c.id}/view`);
     } catch (e) {
@@ -3061,6 +3086,11 @@ app.patch('/api/cases/:id/assign-planner', requirePermission('change_case_planne
     const nowStr = formatClinicDateTime();
     db.sqlite.prepare('UPDATE cases SET clinical_json = ?, updated_at = ? WHERE id = ?')
         .run(JSON.stringify(clinical), nowStr, req.caseRow.id);
+    // A new case starts planning the moment it has a planner.
+    if (req.caseRow.status?.value === 'newly-created') {
+        db.sqlite.prepare('UPDATE cases SET status_value = ?, status_json = ? WHERE id = ?').run('in-planning', JSON.stringify({ value: 'in-planning', label: CASE_STATUS_MAP['in-planning'], color: 'primary' }), req.caseRow.id);
+    }
+    if (plannerRow.id !== req.user.id) notifyUsers([plannerRow.id], 'case_lifecycle', 'A case was assigned to you for planning', `Case ${req.caseRow.case_id}`, `/cases/${req.caseRow.id}/view`);
     db.insertAuditLog({ user: req.user, action: 'ASSIGN_PLANNER', resourceType: 'case', resourceId: req.caseRow.id, details: `Assigned planner ${plannerRow.id} (${pFullName})`, ip: req.ip });
     res.json({ success: true, message: 'CAD Planner assigned successfully', data: { planner: plannerObj } });
 });
@@ -3139,13 +3169,14 @@ const CASE_STATUS_MAP = {
 };
 const ALLOWED_CASE_STATUSES = new Set(Object.keys(CASE_STATUS_MAP));
 // The only statuses these roles may set. Admins set any; coordinators set none.
+// Planner hands to QC. QC sends it back, clears it, or sends the finished plan to the doctor. Post-processing runs it from step files to delivery.
+const MANUFACTURING_STEPS = ['in-manufacturing', 'ready-to-ship', 'package-in-transit', 'package-delivered'];
 const ROLE_STATUSES = {
     planner: ['check-plan-quality'],
-    qa: ['start-manufacturing'],
-    'post-processing': ['treatment-plan-uploaded', 'plan-step-files-ready', 'in-manufacturing']
+    qa: ['plan-needs-correction', 'plan-qa-cleared', 'review-treatment-plan'],
+    'post-processing': ['plan-step-files-ready', 'start-manufacturing', ...MANUFACTURING_STEPS]
 };
 // A role's own statuses, plus the production steps for anyone the super admin gave "change manufacturing status".
-const MANUFACTURING_STEPS = ['in-manufacturing', 'ready-to-ship', 'package-in-transit', 'package-delivered'];
 function roleStatuses(user) {
     const own = ROLE_STATUSES[getUserRole(user)];
     const steps = (user?.permissions || []).includes('change_manufacturing_status') ? MANUFACTURING_STEPS : [];
@@ -3189,7 +3220,7 @@ app.patch('/api/cases/:id/status', requireAuth, loadCaseParam('id'), (req, res) 
     }
     // Block non-admins from skipping a case straight into manufacturing/shipping before it has reached plan approval.
     // shortcut: forward-gate only; a full per-transition state machine (incl. legal backward correction loops) may need product rules.
-    if (!['super-admin', 'admin', 'qa'].includes(role)) {
+    if (!['super-admin', 'admin'].includes(role)) {
         const order = Object.keys(CASE_STATUS_MAP);
         const approvalIdx = order.indexOf('plan-approved');
         const manufacturingIdx = order.indexOf('plan-step-files-needed');
@@ -3199,6 +3230,15 @@ app.patch('/api/cases/:id/status', requireAuth, loadCaseParam('id'), (req, res) 
         if (!isCancel && manufacturingIdx >= 0 && tgtIdx >= manufacturingIdx && curIdx < approvalIdx) {
             return res.status(409).json({ success: false, message: 'Case must reach treatment-plan approval before entering manufacturing or shipping.' });
         }
+    }
+    // The doctor's approve / request-changes buttons only appear at "Review Treatment Plan", so there must be a plan to review.
+    if (val === 'review-treatment-plan' && !['super-admin', 'admin'].includes(role)) {
+        const plan = db.sqlite.prepare("SELECT * FROM treatment_plans WHERE case_id = ? AND status_value != 'approved' ORDER BY id DESC").get(req.caseRow.id);
+        const missing = !plan ? ['the treatment plan (simulation and IPR chart)'] : [
+            !(plan.simulation_link || plan.container_file_url || plan.zip_file_url) && 'the simulation (link or file)',
+            !plan.ipr_chart_file_url && 'the IPR chart PDF'
+        ].filter(Boolean);
+        if (missing.length) return res.status(409).json({ success: false, message: `Add ${missing.join(' and ')} before sending the case to the doctor.` });
     }
     const statusObj = {
         value: val,
@@ -3230,7 +3270,7 @@ app.patch('/api/cases/:id/status', requireAuth, loadCaseParam('id'), (req, res) 
         db.sqlite.prepare('UPDATE cases SET clinical_json = ?, shipment_batches_json = ? WHERE id = ?').run(JSON.stringify(clinical), JSON.stringify(Array.isArray(batches) ? batches : []), req.caseRow.id);
     }
     stampTimers(req.caseRow.id, val);
-    notifyCase(req, req.caseRow.id, 'case_lifecycle', `Status changed to ${CASE_STATUS_MAP[val] || val}`);
+    notifyCase(req, req.caseRow.id, 'case_lifecycle', val === 'review-treatment-plan' ? 'A treatment plan is ready for review' : `Status changed to ${CASE_STATUS_MAP[val] || val}`, { staffOnly: INTERNAL_STATUSES.includes(val) });
     db.insertAuditLog({ user: req.user, action: 'CASE_STATUS_CHANGED', resourceType: 'case', resourceId: req.caseRow.id, details: `Changed status to ${val}`, ip: req.ip });
     res.json({ success: true, message: 'Case status updated successfully' });
 });
@@ -3749,7 +3789,7 @@ const CHAT_ONLINE_MS = 45000, CHAT_TYPING_MS = 4000;
 
 app.get('/api/chat/access', requireAuth, (req, res) => {
     chatSeen.set(Number(req.user.id), Date.now()); // the page calls this every 30s, which doubles as the "online" heartbeat
-    res.json({ data: { enabled: chatAllowedRoles(req.user).length > 0, can_manage: Boolean(req.user.is_super_admin), hide_discussion: ['planner', 'qa'].includes(getUserRole(req.user)), api_docs: ['super-admin', 'admin'].includes(getUserRole(req.user)) } });
+    res.json({ data: { role: getUserRole(req.user), enabled: chatAllowedRoles(req.user).length > 0, can_manage: Boolean(req.user.is_super_admin), hide_discussion: ['planner', 'qa'].includes(getUserRole(req.user)), api_docs: ['super-admin', 'admin'].includes(getUserRole(req.user)) } });
 });
 app.get('/api/chat/rules', requireAuth, superOnly, (req, res) => {
     res.json({ data: { roles: Object.fromEntries(CHAT_ROLES.map(r => [r, ROLE_LABELS[r] || r])), rules: chatRules() } });
@@ -3927,12 +3967,7 @@ app.get('/api/notifications', requireAuth, (req, res) => {
 });
 
 app.get('/api/notifications/unread-counts', requireAuth, (req, res) => {
-    const by = { chat: 0, case_lifecycle: 0, case_discussion: 0, administrative_alert: 0 };
-    for (const r of db.sqlite.prepare('SELECT category, COUNT(*) AS cnt FROM notifications WHERE user_id = ? AND is_read = 0 GROUP BY category').all(req.user.id)) {
-        by[r.category === 'alerts' ? 'administrative_alert' : r.category] = (by[r.category === 'alerts' ? 'administrative_alert' : r.category] || 0) + r.cnt;
-    }
-    const total = Object.values(by).reduce((a, b) => a + b, 0);
-    res.json({ data: { total, by_category: by, by_tab: { all: total, case_lifecycle: by.case_lifecycle + by.case_discussion, messages: by.chat, alerts: by.administrative_alert } } });
+    res.json({ data: unreadSummary(req.user.id) });
 });
 
 app.patch('/api/notifications/:id/read', requireAuth, (req, res) => {
@@ -3985,7 +4020,10 @@ app.post('/api/cases/:id/treatment-plans', ...requireCaseAccess('view_all_cases'
     `).run(req.caseRow.id, title, upper, lower, statusVal, JSON.stringify(statusObj), byField('ipr_chart_file'), byField('container_file'), byField('zip_file'), simLink, desc, formatClinicDateTime());
     const created = formatPlanForApi(req, db.sqlite.prepare('SELECT * FROM treatment_plans WHERE id = ?').get(Number(ins.lastInsertRowid)));
     stampTimers(req.caseRow.id, 'treatment-plan-uploaded');
-    notifyCase(req, req.caseRow.id, 'case_lifecycle', 'A treatment plan is ready for review');
+    // A plan added during QC marks the case "Treatment Plan Uploaded"; the doctor is told only when QC sends it ("Review Treatment Plan").
+    const withQc = QC_STATUSES.includes(req.caseRow.status?.value);
+    if (withQc) db.sqlite.prepare('UPDATE cases SET status_value = ?, status_json = ?, updated_at = ? WHERE id = ?').run('treatment-plan-uploaded', JSON.stringify({ value: 'treatment-plan-uploaded', label: CASE_STATUS_MAP['treatment-plan-uploaded'], color: 'primary' }), formatClinicDateTime(), req.caseRow.id);
+    notifyCase(req, req.caseRow.id, 'case_lifecycle', withQc ? 'Treatment plan added' : 'A treatment plan is ready for review', { staffOnly: withQc });
     db.insertAuditLog({ user: req.user, action: 'CREATE_TREATMENT_PLAN', resourceType: 'case', resourceId: req.caseRow.id, details: `Uploaded treatment plan "${title}"`, ip: req.ip });
     res.status(201).json({ success: true, message: 'Treatment plan created successfully', data: created });
 });
@@ -4334,7 +4372,9 @@ app.get('/api/clients/as-filter-options', requireAuth, (req, res) => {
     res.json({ data: rows.map(c => ({ id: c.id, label: c.name, prefix: c.case_id_prefix })) });
 });
 
-app.get('/api/clients/verify-case-id-prefix', requirePermission('manage_users_roles'), (req, res) => {
+app.get('/api/clients/verify-case-id-prefix', requireAuth, (req, res) => {
+    // Doctors reach this from their own "Add sub client" form; it only says whether a prefix is taken.
+    if (!canUser(req.user, 'manage_users_roles') && getUserRole(req.user) !== 'client') return res.status(403).json({ success: false, message: 'Forbidden.' });
     const prefix = String(req.query.case_id_prefix || '').toUpperCase().trim();
     if (['REF', 'RET'].includes(prefix)) {
         return res.status(422).json({ message: 'The prefixes REF and RET are reserved.', errors: { case_id_prefix: ['Reserved for refinements and retainers.'] } });
@@ -4797,14 +4837,14 @@ app.get('/api/sub-clients/filter-options', requireAuth, (req, res) => {
     const role = getUserRole(req.user);
     const clients = role === 'client'
         ? db.sqlite.prepare('SELECT id, name FROM clients WHERE id = ?').all(Number(req.user.client_id))
-        : (['super-admin', 'admin', 'planner', 'accounts'].includes(role) ? db.sqlite.prepare('SELECT id, name FROM clients ORDER BY id ASC').all() : []);
+        : (['super-admin', 'admin', 'accounts'].includes(role) ? db.sqlite.prepare('SELECT id, name FROM clients ORDER BY id ASC').all() : []);
     res.json({ data: { clients: clients.map(db.plain), statuses: { active: 'Active', inactive: 'Inactive' } } });
 });
 
 app.get('/api/sub-clients', requireAuth, (req, res) => {
     const role = getUserRole(req.user);
     const pinned = role === 'client' || role === 'sub-client';
-    if (!['super-admin', 'admin', 'case-coordinator', 'planner', 'accounts', 'client', 'sub-client'].includes(role) || req.user.see_only_own_uploads) {
+    if (!['super-admin', 'admin', 'case-coordinator', 'accounts', 'client', 'sub-client'].includes(role) || req.user.see_only_own_uploads) {
         return res.status(403).json({ success: false, message: 'Forbidden.' });
     }
     const { page, perPage, offset } = paginateParams(req.query);
@@ -4843,26 +4883,52 @@ function manageSubClients(req, res, next) {
     const clinic = getUserRole(req.user) === 'client' && !req.user.see_only_own_uploads && db.sqlite.prepare('SELECT is_sub_clients_allowed FROM clients WHERE id = ?').get(clinicId);
     const target = req.params.id ? db.sqlite.prepare('SELECT parent_client_id FROM sub_clients WHERE id = ?').get(parseInt(req.params.id, 10)) : null;
     if (!clinic || clinic.is_sub_clients_allowed !== 'YES' || (req.params.id && (!target || Number(target.parent_client_id) !== clinicId))) {
+        cleanupUploadedFiles(req);
         return res.status(403).json({ success: false, message: 'Forbidden: You can only manage the sub clients of your own clinic.' });
     }
     req.body = { ...(req.body || {}), parent_id: clinicId };
     next();
 }
-app.post('/api/sub-clients', manageSubClients, (req, res) => {
+app.post('/api/sub-clients', requireAuth, upload.single('logo'), manageSubClients, async (req, res) => {
+    if (!(await validateRequestFiles(req, res))) return;
     const body = req.body || {};
     const rawName = scalarStr(body.client_name ?? body.name, 200, '');
     if (rawName === null || !rawName.trim()) {
+        cleanupUploadedFiles(req);
         return res.status(400).json({ success: false, message: 'Sub client name is required.' });
     }
-    const parentId = parseInt(body.parent_id, 10) || 1;
+    const parentId = parseInt(body.parent_id, 10) || 0;
+    if (!db.sqlite.prepare('SELECT 1 FROM clients WHERE id = ?').get(parentId)) {
+        cleanupUploadedFiles(req);
+        return res.status(422).json({ success: false, message: 'Please choose the clinic this sub client belongs to.', errors: { parent_id: ['Please choose the clinic this sub client belongs to.'] } });
+    }
+    // The form carries the sub client's own login; check it before anything is saved.
+    const username = (scalarStr(body.username, 100, '') || '').trim();
+    const loginEmail = (scalarStr(body.email, 160, '') || '').trim().toLowerCase();
+    if (username) {
+        const fail = (field, msg, code = 422) => { cleanupUploadedFiles(req); res.status(code).json({ success: false, message: msg, errors: { [field]: [msg] } }); };
+        if (!isStrongPassword(body.password)) return fail('password', 'A strong password (>=8 chars, uppercase, lowercase, number) is required.');
+        if (db.sqlite.prepare('SELECT id FROM users WHERE LOWER(username) = LOWER(?)').get(username)) return fail('username', 'Username already exists.', 409);
+        if (loginEmail && db.sqlite.prepare('SELECT id FROM users WHERE LOWER(email) = LOWER(?)').get(loginEmail)) return fail('email', 'Email already exists.', 409);
+    }
     const name = sanitizeText(rawName.trim());
     const prefix = sanitizeText(String(body.case_id_prefix || 'SUB').toUpperCase().slice(0, 12));
     const email = sanitizeText(String(body.email || ''));
     const phone = sanitizeText(String(body.phone || ''));
     const statusJson = JSON.stringify({ label: 'Active', value: 'active', color: 'success' });
     const extra = { country: sanitizeText(String(body.country || '')), last_case_number: parseInt(body.last_case_number, 10) || 0, cases_count: 0 };
+    if (req.file) extra.logo_url = `/uploads/${req.file.filename}`;
     const ins = db.sqlite.prepare('INSERT INTO sub_clients (parent_client_id, name, email, phone, case_id_prefix, status_json, extra_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
         .run(parentId, name, email, phone, prefix, statusJson, JSON.stringify(extra), formatClinicDateTime());
+    if (username) {
+        const { hash, salt } = await hashPasswordAsync(body.password);
+        const perms = Array.from(new Set([...(ROLE_DEFAULT_PERMS['sub-client'] || []), ...Object.entries(PERMISSION_MATRIX['sub-client'] || {}).filter(([, v]) => v !== 'N').map(([k]) => k)]));
+        const made = db.sqlite.prepare(`
+            INSERT INTO users (name, full_name, first_name, last_name, username, email, phone, role_slug, gender, is_super_admin, client_id, see_only_own_uploads, status_value, status_json, profile_pic_url, password_hash, password_salt, permissions_json, integrations_json, extra_json, created_at)
+            VALUES (?, ?, ?, '', ?, ?, ?, 'sub-client', 'other', 0, ?, 1, 'active', ?, '/assets/velourcare-square.png', ?, ?, ?, '{}', ?, ?)
+        `).run(name, name, name, username, loginEmail || `${NO_EMAIL_PREFIX}${username.toLowerCase()}`, phone, parentId, statusJson, hash, salt, JSON.stringify(perms), JSON.stringify({ sub_client_id: Number(ins.lastInsertRowid) }), formatClinicDateTime());
+        db.insertAuditLog({ user: req.user, action: 'USER_CREATED', resourceType: 'user', resourceId: Number(made.lastInsertRowid), details: `Created sub client login ${username}`, ip: req.ip });
+    }
     res.json({ success: true, message: 'Sub client created successfully', data: { id: Number(ins.lastInsertRowid), name, email, phone, parent_client_id: parentId, case_id_prefix: prefix, ...extra } });
 });
 
@@ -5276,7 +5342,7 @@ app.post('/api/invoices/:id/submit-payment-proof', requireAuth, (req, res, next)
 // ==========================================
 app.get('/api/vendors', requireAuth, (req, res) => {
     const role = getUserRole(req.user);
-    if (!['super-admin', 'admin', 'planner', 'vendor'].includes(role)) {
+    if (!['super-admin', 'admin', 'vendor'].includes(role)) {
         return res.status(403).json({ success: false, message: 'Forbidden.' });
     }
     const { page, perPage, offset } = paginateParams(req.query);
@@ -5307,7 +5373,7 @@ app.get('/api/vendors/manufacturing-filter-options', requireAuth, (req, res) => 
 
 app.get('/api/vendors/:id', requireAuth, (req, res) => {
     const role = getUserRole(req.user);
-    if (!['super-admin', 'admin', 'planner', 'vendor'].includes(role)) return res.status(403).json({ success: false, message: 'Forbidden.' });
+    if (!['super-admin', 'admin', 'vendor'].includes(role)) return res.status(403).json({ success: false, message: 'Forbidden.' });
     const v = db.sqlite.prepare('SELECT * FROM vendors WHERE id = ?').get(parseInt(req.params.id, 10));
     if (!v) return res.status(404).json({ message: 'Vendor not found.' });
     res.json({ data: { ...db.parseJson(v.extra_json, {}), id: v.id, name: v.name, vendor_name: v.name, email: v.email, phone: v.phone, status: db.parseJson(v.status_json, {}), services: db.parseJson(v.services_json, []) } });
@@ -6049,7 +6115,8 @@ app.get(['/uploads/:filename', '/storage/uploads/:filename'], (req, res) => {
 
     db.insertAuditLog({ user: req.user, action: 'DOWNLOAD_FILE', resourceType: 'case', resourceId: ownership ? ownership.case_id : null, details: `Downloaded ${safeName}`, ip: req.ip });
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+    const shownName = (db.sqlite.prepare('SELECT original_name FROM case_attachments WHERE disk_filename = ?').get(safeName)?.original_name || safeName).replace(/[^\w. ()-]/g, '_');
+    res.setHeader('Content-Disposition', `${/\.(pdf|png|jpe?g|gif|webp)$/i.test(safeName) ? 'inline' : 'attachment'}; filename="${shownName}"`);
     return sendProtectedFile(res, safeName, { asDownload: false });
 });
 

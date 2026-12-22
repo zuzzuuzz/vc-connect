@@ -147,12 +147,16 @@ async function api(method, urlPath, token, body = undefined, extraHeaders = {}) 
         assert.strictEqual(o3cUp.status, 200, 'VELOURCARE-ORTHO .o3c magic bytes accepted');
 
         // 4. CLN-03 & CLN-05 & CLN-07
+        assert.strictEqual((await api('GET', '/api/cases/2', planner)).status, 403, 'planner cannot open a case that is not assigned to them');
+        const plannerId = (await api('GET', '/api/auth/user', planner)).json.id;
+        assert.strictEqual((await api('PATCH', '/api/cases/2/assign-planner', admin, { planner_id: plannerId })).status, 200, 'admin assigns the planner');
         const case2Planner = await api('GET', '/api/cases/2', planner);
         assert(case2Planner.json.data.changeable_statuses && Object.keys(case2Planner.json.data.changeable_statuses).join() === 'check-plan-quality', 'planner may only pick Plan Ready For QC');
         assert(case2Planner.json.data.treatment_plans.every(p => !p.simulation_link || p.simulation_link.startsWith('http')), 'simulation_link formatted as absolute URL');
         assert.strictEqual((await api('PATCH', '/api/cases/2/status', planner, { status: 'check-plan-quality' })).status, 200, 'Planner can send a case to QC');
         assert.strictEqual((await api('PATCH', '/api/cases/2/status', planner, { status: 'plan-qa-cleared' })).status, 403, 'Planner cannot clear QC');
         assert.strictEqual((await api('PATCH', '/api/cases/2/status', planner, { status: 'plan-approved' })).status, 403, 'Planner still blocked from directly setting plan-approved');
+        assert.strictEqual((await api('GET', '/api/cases/2', planner)).status, 403, 'the case leaves the planner once it is with QC');
 
         const case4 = await api('GET', '/api/cases/4', docB);
         assert(case4.json.data.step_files.length >= 1, 'Case 4 has seeded step file');
@@ -173,7 +177,7 @@ async function api(method, urlPath, token, body = undefined, extraHeaders = {}) 
         assert(docComments.json.data.some(c => c.content.includes('Client visible planner note')), 'Shared planner note visible to client role');
 
         // 4b. CLN-09 & CLN-11 (Case 3 manufacturing fields + Step Files Ready capsule)
-        const case3 = await api('GET', '/api/cases/3', planner);
+        const case3 = await api('GET', '/api/cases/3', admin);
         assert.strictEqual(case3.json.data.upperAlignerCount, 8, 'Case 3 upperAlignerCount exposed');
         assert.strictEqual(case3.json.data.lowerAlignerCount, 6, 'Case 3 lowerAlignerCount exposed');
         assert(case3.json.data.vendor && case3.json.data.vendor.name, 'Case 3 exposes vendor object');

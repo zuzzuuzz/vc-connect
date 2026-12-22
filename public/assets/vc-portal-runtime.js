@@ -322,6 +322,8 @@
     XMLHttpRequest.prototype.open = function (method, url) {
         var m = String(url).match(/\/api\/chat\/(\d+)(\/mark-as-read)?(\?|$)/);
         if (m) chatPeerId = Number(m[1]);
+        if (String(method).toUpperCase() === 'GET') leaveClosedCase(this, url);
+        else if (/\/api\/cases\/\d+\/status/.test(url)) sayWhyRefused(this);
         return xhrOpen.apply(this, arguments);
     };
 
@@ -374,9 +376,50 @@
         if (badge.textContent !== text) badge.textContent = text;
         link.setAttribute('aria-label', 'Messages, ' + text + ' unread');
     }
+    // Planner and QC get the one dashboard card that is theirs, worded for their job; its rows open their case list.
+    var DASH_WORDS = {
+        planner: { title: 'My Planning', 'newly-created': 'New Cases', 'in-planning': 'In Planning', 'in-modification': 'Changes Requested' },
+        qa: { title: 'Quality Check', 'newly-created': 'Waiting For QC', 'in-planning': 'Cleared, Preparing Plan', 'in-modification': null }
+    };
+    function trimDashboard() {
+        var words = chatAccess && DASH_WORDS[chatAccess.role];
+        if (!words || !/^\/(dashboard)?$/.test(location.pathname)) return;
+        var mine = document.querySelector('.page-content a.widget-list-item[href="/cases?status=newly-created"]');
+        var card = mine && mine.closest('[class*="col-"]');
+        if (!card) return;
+        Array.prototype.forEach.call(card.parentNode.children, function (c) { if (c !== card && c.style.display !== 'none') c.style.display = 'none'; });
+        var h = card.querySelector('h5'); if (h && h.textContent !== words.title) h.textContent = words.title;
+        card.querySelectorAll('a.widget-list-item').forEach(function (a) {
+            var word = words[(a.getAttribute('href') || '').split('status=')[1]], label = a.querySelector('.item-label');
+            if (word === null) { if (!a.classList.contains('d-none')) a.classList.replace('d-flex', 'd-none'); }
+            else if (word && label && label.textContent !== word) label.textContent = word;
+        });
+    }
+    document.addEventListener('click', function (e) {
+        var a = chatAccess && DASH_WORDS[chatAccess.role] && e.target.closest && e.target.closest('.page-content a.widget-list-item');
+        if (a) { e.preventDefault(); e.stopPropagation(); goTo('/cases'); } // the status filter in the link does not match these roles' rows
+    }, true);
+    // A case leaves a role's list when it moves on; an old link to it then goes back to the list instead of a blank case page.
+    function leaveClosedCase(xhr, url) {
+        var m = String(url).match(/\/api\/cases\/(\d+)(\?|$)/);
+        if (m) xhr.addEventListener('load', function () {
+            if ((xhr.status === 403 || xhr.status === 404) && location.pathname.indexOf('/cases/' + m[1] + '/') === 0) goTo('/cases');
+        });
+    }
+    // The page only says "failed" when a status change is refused; put the server's reason into that message.
+    function sayWhyRefused(xhr) {
+        xhr.addEventListener('load', function () {
+            if (xhr.status !== 409 && xhr.status !== 403) return;
+            var why; try { why = (typeof xhr.response === 'string' ? JSON.parse(xhr.response) : xhr.response).message; } catch (e) {}
+            if (why) setTimeout(function () { var t = document.querySelector('.swal2-toast .swal2-title'); if (t) t.textContent = why; }, 150);
+        });
+    }
     function chatExtras() {
         if (onAuthPage()) { chatAccess = null; return; }
+        // Saved logins belong on the sign-in page only: stop the browser filling them into "Add user" and similar forms.
+        document.querySelectorAll('input:not([autocomplete])').forEach(function (el) { el.setAttribute('autocomplete', el.type === 'password' ? 'new-password' : 'off'); });
         if (!chatAccess) { askChatAccess(); return; }
+        trimDashboard();
         // way in: an icon beside the notification bell
         var bell = document.getElementById('page-header-notifications-dropdown');
         if (bell && !document.querySelector('.vc-chat-link')) {
@@ -391,9 +434,10 @@
         }
         if (location.pathname === '/api-documentation' && !chatAccess.api_docs) { goTo('/dashboard'); return; }
         // Roles the app has no dashboard for land on an empty "contact an administrator" page; send them to their cases instead.
-        if ((location.pathname === '/' || location.pathname === '/dashboard') && document.querySelector('a[href="/cases"]')) {
+        var home = document.querySelector('a[href="/cases"]') ? '/cases' : (document.querySelector('a[href="/invoices"]') ? '/invoices' : null); // accounts has no cases
+        if ((location.pathname === '/' || location.pathname === '/dashboard') && home) {
             var pc = document.querySelector('.page-content');
-            if (pc && pc.textContent.indexOf("contact an administrator if you don't see your dashboard") !== -1) { goTo('/cases'); return; }
+            if (pc && pc.textContent.indexOf("contact an administrator if you don't see your dashboard") !== -1) { goTo(home); return; }
         }
         if (location.pathname !== '/messages') return;
         if (!chatAccess.enabled) { goTo('/dashboard'); return; }
