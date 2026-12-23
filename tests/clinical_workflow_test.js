@@ -59,11 +59,11 @@ async function run() {
     const caseAfterReject = await apiRequest('/api/cases/1');
     const caseStatusAfterReject = caseAfterReject.data && caseAfterReject.data.data && caseAfterReject.data.data.status && caseAfterReject.data.data.status.value;
     console.log(`   Case 1 status after reject: ${caseStatusAfterReject}`);
-    if (rejectRes.status !== 200 || caseStatusAfterReject !== 'needs-revision') {
-        console.error(`   ❌ Expected status 200 and case status 'needs-revision', got: ${rejectRes.status} / '${caseStatusAfterReject}'`);
+    if (rejectRes.status !== 200 || caseStatusAfterReject !== 'in-modification') {
+        console.error(`   ❌ Expected status 200 and case status 'in-modification', got: ${rejectRes.status} / '${caseStatusAfterReject}'`);
         failed++;
     } else {
-        console.log('   ✅ PASS (Case status transitioned to needs-revision)');
+        console.log('   ✅ PASS (Case status transitioned to in-modification)');
     }
 
     // 2. Approve Revised Treatment Plan

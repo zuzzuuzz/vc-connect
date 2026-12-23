@@ -679,7 +679,8 @@ function createDatabase(customPath = null, options = {}) {
         "ALTER TABLE bank_accounts ADD COLUMN extra_json TEXT DEFAULT '{}'",
         "ALTER TABLE case_comments ADD COLUMN is_internal INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE case_attachments ADD COLUMN file_type TEXT",
-        "ALTER TABLE notifications ADD COLUMN action_destination TEXT"
+        "ALTER TABLE notifications ADD COLUMN action_destination TEXT",
+        "ALTER TABLE treatment_plans ADD COLUMN modifications_json TEXT"
     ];
     for (const m of COLUMN_MIGRATIONS) { try { sqlite.exec(m); } catch (e) {} }
 
@@ -912,7 +913,7 @@ function createDatabase(customPath = null, options = {}) {
             zip_file_url: r.zip_file_url,
             simulation_link: r.simulation_link,
             description: r.description,
-            modifications: [],
+            modifications: parseJson(r.modifications_json, []),
             review: parseJson(r.review_json, null),
             plan_document_data: parseJson(r.plan_document_json, {}),
             created_at: { human_readable: r.created_at, timestamp: r.created_at }

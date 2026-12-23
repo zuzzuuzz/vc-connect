@@ -136,7 +136,11 @@ const login = async u => (await api('POST', '/api/auth/login', null, { username:
         const told = async (t, re) => (await api('GET', '/api/notifications?per_page=100', t)).json.data.filter(n => n.action_destination === '/cases/3/view' && re.test(n.title)).length;
         // Until a case is assigned, the planner neither lists nor opens it; the front office always does.
         await api('PATCH', '/api/cases/3/status', admin, { status: 'newly-created' });
-        const unassign = id => api('PATCH', `/api/cases/${id}/assign-planner`, admin, { planner_id: 1 });
+        // Only a planner can be given a case, so 'unassigned from this planner' means given to another planner.
+        const otherPlanner = (await api('POST', '/api/users', admin, { username: 'other_planner', first_name: 'Other', last_name: 'Planner', password: PASS, role: 'planner' })).json.data.id;
+        assert.strictEqual((await api('PATCH', '/api/cases/3/assign-planner', admin, { planner_id: 1 })).status, 400, 'an admin cannot be picked as the planner');
+        assert.strictEqual((await api('PATCH', '/api/cases/3/assign-planner', coordT, { planner_id: (await api('GET', '/api/auth/user', coordT)).json.id })).status, 400, 'nor can a coordinator');
+        const unassign = id => api('PATCH', `/api/cases/${id}/assign-planner`, admin, { planner_id: otherPlanner });
         for (const id of await caseIds(admin)) await unassign(id);
         assert.deepStrictEqual(await caseIds(plannerT), [], 'planner lists nothing while no case is assigned to them');
         assert.strictEqual(await opens(plannerT), 403, 'planner cannot open an unassigned case');
@@ -190,12 +194,25 @@ const login = async u => (await api('POST', '/api/auth/login', null, { username:
         const planUrl = '/api/cases/3/treatment-plans/' + qcPlan.json.data.id;
         assert.strictEqual((await api('POST', planUrl + '/reject', doc, { notes: 'more space please' })).status, 200, 'doctor asks for changes');
         assert.strictEqual(await opens(plannerT), 200, 'the case is back with the planner');
-        assert.strictEqual(await told(plannerT, /Changes requested/), 1, 'planner is told of the change request');
-        assert.strictEqual(await told(admin, /Changes requested/), 1, 'so is the front office');
+        assert.strictEqual(await told(plannerT, /Modification 1 requested/), 1, 'planner is told of the change request');
+        assert.strictEqual(await told(admin, /Modification 1 requested/), 1, 'so is the front office');
         assert.strictEqual(await setStatus(plannerT, 'check-plan-quality'), 200);
-        assert.strictEqual(await setStatus(qcT, 'review-treatment-plan'), 200, 'QC re-sends the revised plan');
+        // The plan that was sent stays as a record; the answer is a new plan, titled as modification 1 of this case.
+        const resend = await api('PATCH', '/api/cases/3/status', qcT, { status: 'review-treatment-plan' });
+        assert.ok(resend.status === 409 && /new treatment plan for Modification 1/.test(resend.json.message), 'QC cannot re-send the plan the doctor sent back');
+        assert.strictEqual((await api('PUT', planUrl, qcT, { title: 'changed' })).status, 409, 'nor change it');
+        const modForm = new FormData();
+        modForm.append('title', 'QC plan'); modForm.append('simulation_link', simUrl);
+        modForm.append('ipr_chart_file', new Blob([Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n')], { type: 'application/pdf' }), 'ipr2.pdf');
+        const modPlan = await (await fetch(`${BASE}/api/cases/3/treatment-plans`, { method: 'POST', headers: { Authorization: `Bearer ${qcT}`, Accept: 'application/json' }, body: modForm })).json();
+        assert.strictEqual(modPlan.data.title, 'Modification 1 - QC plan', 'the new plan is titled as the modification');
+        const history = (await api('GET', '/api/cases/3/treatment-plans', admin)).json.data;
+        const sentBack = history.find(p => p.id === qcPlan.json.data.id);
+        assert(history.length >= 2 && sentBack.modifications.length === 1 && sentBack.modifications[0].index === 1 && sentBack.ipr_chart_file_url, 'super admin still has the plan that was sent, with its modification request');
+        assert.strictEqual(await setStatus(qcT, 'review-treatment-plan'), 200, 'QC sends the modified plan');
+        assert.strictEqual((await api('POST', planUrl + '/reject', doc, { notes: 'again' })).status, 409, 'a plan can be sent back only once');
         assert.strictEqual(await opens(ppT), 403, 'post-processing cannot open a case before the doctor approves');
-        assert.strictEqual((await api('POST', planUrl + '/approve', doc)).status, 200, 'doctor approves');
+        assert.strictEqual((await api('POST', '/api/cases/3/treatment-plans/' + modPlan.data.id + '/approve', doc)).status, 200, 'doctor approves');
         assert.strictEqual(await told(ppT, /Treatment plan approved/), 1, 'post-processing is told of the approval');
         assert.strictEqual(await told(admin, /Treatment plan approved/), 1, 'so is the front office');
         assert(await opens(plannerT) === 403 && await opens(qcT) === 403, 'an approved case is with neither planner nor QC');
@@ -447,6 +464,11 @@ const login = async u => (await api('POST', '/api/auth/login', null, { username:
         const movedCase = (await soloCases()).find(c => /^SK-/.test(c.case_id)); // the doctor now also sees the clinic's other cases
         assert(movedCase && movedCase.client_id === 1, 'the case moved with the doctor and kept its number');
         assert.strictEqual((await clinicOf(own.id)).status.value, 'inactive', 'the emptied private account is switched off');
+
+        // A step file entry needs a file or a download link; a link alone is enough, nothing at all is refused.
+        assert.strictEqual((await api('POST', '/api/cases/1/step-files', admin, { description: 'none' })).status, 400, 'an empty step file entry is refused');
+        const linkOnly = await api('POST', '/api/cases/1/step-files', admin, { v_tratransfer_link: 'https://we.tl/t-example' });
+        assert(linkOnly.status === 200 && linkOnly.json.data.zip_file_url === null, 'a download link alone is saved as a step file');
 
         // Restore keeps users linked to their clinics.
         process.env.NODE_ENV = 'development';

@@ -2475,7 +2475,7 @@ function getCasesFilterOptionsPayload(user) {
 
     const planners = {};
     if (!['vendor', 'accounts', 'none'].includes(role)) {
-        const pRows = db.sqlite.prepare("SELECT id, name, full_name FROM users WHERE role_slug IN ('planner','case-coordinator','admin','super-admin') AND status_value = 'active' ORDER BY id ASC").all();
+        const pRows = db.sqlite.prepare("SELECT id, name, full_name FROM users WHERE role_slug = 'planner' AND status_value = 'active' ORDER BY id ASC").all();
         for (const p of pRows) planners[p.id] = p.full_name || p.name;
     }
 
@@ -3116,7 +3116,7 @@ app.get('/api/cases/:id/activities', ...requireCaseAccess('view_all_cases'), (re
 app.patch('/api/cases/:id/assign-planner', requirePermission('change_case_planner'), loadCaseParam('id'), (req, res) => {
     const plannerId = parseInt(req.body?.planner_id, 10);
     const plannerRow = Number.isFinite(plannerId) && plannerId > 0
-        ? db.sqlite.prepare("SELECT id, name, full_name, username, profile_pic_url FROM users WHERE id = ? AND role_slug IN ('planner','case-coordinator','admin','super-admin') AND status_value = 'active'").get(plannerId)
+        ? db.sqlite.prepare("SELECT id, name, full_name, username, profile_pic_url FROM users WHERE id = ? AND role_slug = 'planner' AND status_value = 'active'").get(plannerId)
         : null;
     if (!plannerRow) {
         return res.status(400).json({
@@ -3288,8 +3288,9 @@ app.patch('/api/cases/:id/status', requireAuth, loadCaseParam('id'), (req, res) 
     }
     // The doctor's approve / request-changes buttons only appear at "Review Treatment Plan", so there must be a plan to review.
     if (val === 'review-treatment-plan' && !['super-admin', 'admin'].includes(role)) {
-        const plan = db.sqlite.prepare("SELECT * FROM treatment_plans WHERE case_id = ? AND status_value != 'approved' ORDER BY id DESC").get(req.caseRow.id);
-        const missing = !plan ? ['the treatment plan (simulation and IPR chart)'] : [
+        const plan = db.sqlite.prepare("SELECT * FROM treatment_plans WHERE case_id = ? AND status_value NOT IN ('approved', 'revision-requested') ORDER BY id DESC").get(req.caseRow.id);
+        const round = modificationCount(req.caseRow.id);
+        const missing = !plan ? [round ? `a new treatment plan for Modification ${round} (simulation and IPR chart)` : 'the treatment plan (simulation and IPR chart)'] : [
             !(plan.simulation_link || plan.container_file_url || plan.zip_file_url) && 'the simulation (link or file)',
             !plan.ipr_chart_file_url && 'the IPR chart PDF'
         ].filter(Boolean);
@@ -3485,24 +3486,25 @@ app.get('/api/cases/:id/step-files', ...requireCaseAccess('view_all_cases'), (re
 });
 
 app.post('/api/cases/:id/step-files', ...requireCaseAccess('view_all_cases'), needPerm('create_step_files'), upload.single('zip_file'), async (req, res) => {
-    if (!req.file) {
-        return res.status(400).json({ success: false, message: "An archive or model file (.zip, .rar, .7z, .stl, .ply, .o3c) is required." });
+    const stepLink = sanitizeText(String(req.body?.v_tratransfer_link || '')).trim();
+    if (!req.file && !stepLink) {
+        return res.status(400).json({ success: false, message: "Add a step file (.zip, .rar, .7z, .stl, .ply, .o3c) or a download link." });
     }
     if (!(await validateRequestFiles(req, res))) return;
     const nowStr = formatClinicDateTime();
-    const safeOrig = sanitizeFileName(req.file.originalname);
+    const safeOrig = req.file ? sanitizeFileName(req.file.originalname) : null;
     const statusJson = JSON.stringify({ value: 'client-review-pending', label: 'Pending Review', color: 'info' });
     const ins = db.sqlite.prepare(`
         INSERT INTO step_files (case_id, client_id, uploader_id, v_tratransfer_link, description, disk_filename, zip_file_url, zip_file_name, status_json, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
         req.caseRow.id, req.caseRow.client_id, req.user.id,
-        sanitizeText(String(req.body?.v_tratransfer_link || '')),
+        stepLink,
         sanitizeRichHtml(String(req.body?.description || '')),
-        req.file.filename, `/uploads/${req.file.filename}`, safeOrig, statusJson, nowStr, nowStr
+        req.file ? req.file.filename : null, req.file ? `/uploads/${req.file.filename}` : null, safeOrig, statusJson, nowStr, nowStr
     );
     const created = db.mapStepFileRow(db.sqlite.prepare('SELECT * FROM step_files WHERE id = ?').get(Number(ins.lastInsertRowid)));
-    db.insertAuditLog({ user: req.user, action: 'UPLOAD_STEP_FILE', resourceType: 'case', resourceId: req.caseRow.id, details: `Uploaded step file ${safeOrig}`, ip: req.ip });
+    db.insertAuditLog({ user: req.user, action: 'UPLOAD_STEP_FILE', resourceType: 'case', resourceId: req.caseRow.id, details: safeOrig ? `Uploaded step file ${safeOrig}` : 'Added a step file download link', ip: req.ip });
     res.json({ success: true, message: 'Step file uploaded successfully', data: created });
 });
 
@@ -4060,7 +4062,9 @@ app.get('/api/cases/:id/treatment-plans', ...requireCaseAccess('view_all_cases')
 app.post('/api/cases/:id/treatment-plans', ...requireCaseAccess('view_all_cases'), needPerm('create_treatment_plans'), upload.any(), async (req, res) => {
     if (!(await validateRequestFiles(req, res))) return;
     const body = req.body || {};
-    const title = sanitizeText(String(body.title || `Plan - Case ${req.caseRow.case_id}`).trim()) || `Plan - Case ${req.caseRow.case_id}`;
+    const rawTitle = sanitizeText(String(body.title || `Plan - Case ${req.caseRow.case_id}`).trim()) || `Plan - Case ${req.caseRow.case_id}`;
+    const round = modificationCount(req.caseRow.id);
+    const title = round && !/^Modification \d/i.test(rawTitle) ? `Modification ${round} - ${rawTitle}` : rawTitle;
     const upper = Math.max(0, parseInt(body.upper_aligner_count ?? req.caseRow.upper_aligners ?? 0, 10) || 0);
     const lower = Math.max(0, parseInt(body.lower_aligner_count ?? req.caseRow.lower_aligners ?? 0, 10) || 0);
     const simLink = cleanLink(body.simulation_link, `/simulation/${req.caseRow.id}`);
@@ -4083,6 +4087,12 @@ app.post('/api/cases/:id/treatment-plans', ...requireCaseAccess('view_all_cases'
     res.status(201).json({ success: true, message: 'Treatment plan created successfully', data: created });
 });
 
+const PLAN_KEPT = 'This plan was sent to the doctor and is kept as a record. Add a new plan for the modification instead.';
+const modificationCount = caseId => db.sqlite.prepare("SELECT COUNT(*) AS c FROM treatment_plans WHERE case_id = ? AND status_value = 'revision-requested'").get(caseId).c;
+function refuseKeptPlan(req, res, next) {
+    const row = db.sqlite.prepare('SELECT status_value FROM treatment_plans WHERE id = ? AND case_id = ?').get(parseInt(req.params.planId, 10), req.caseRow.id);
+    return row && row.status_value === 'revision-requested' ? res.status(409).json({ success: false, message: PLAN_KEPT }) : next();
+}
 async function updateTreatmentPlanHandler(req, res) {
     if (!(await validateRequestFiles(req, res))) return;
     const planId = parseInt(req.params.planId, 10);
@@ -4090,6 +4100,10 @@ async function updateTreatmentPlanHandler(req, res) {
     if (!row) {
         cleanupUploadedFiles(req);
         return res.status(404).json({ success: false, message: 'Treatment plan not found.' });
+    }
+    if (row.status_value === 'revision-requested') {
+        cleanupUploadedFiles(req);
+        return res.status(409).json({ success: false, message: PLAN_KEPT });
     }
     const body = req.body || {};
     const title = body.title !== undefined ? sanitizeText(String(body.title)) : row.title;
@@ -4165,7 +4179,7 @@ function sanitizePlanDocument(docData) {
     return docData;
 }
 
-app.put('/api/cases/:caseId/treatment-plans/:planId/document', ...requireCaseAccess('view_all_cases', 'caseId'), needPerm('edit_treatment_plans'), (req, res) => {
+app.put('/api/cases/:caseId/treatment-plans/:planId/document', ...requireCaseAccess('view_all_cases', 'caseId'), needPerm('edit_treatment_plans'), refuseKeptPlan, (req, res) => {
     const planId = parseInt(req.params.planId, 10);
     const planRow = db.sqlite.prepare('SELECT * FROM treatment_plans WHERE id = ? AND case_id = ?').get(planId, req.caseRow.id);
     if (!planRow) return res.status(404).json({ message: 'Treatment plan not found.' });
@@ -4204,7 +4218,7 @@ app.post('/api/cases/:caseId/treatment-plans/:planId/document/import-zip', ...re
 
 // A plan document carries one image per slot (stages, summaries, x-rays), far more than the 10 files other forms may send.
 const uploadPlanDocument = multer({ storage, limits: { fileSize: 150 * 1024 * 1024, files: 60 }, fileFilter: upload.fileFilter });
-app.post('/api/cases/:caseId/treatment-plans/:planId/document', ...requireCaseAccess('view_all_cases', 'caseId'), needPerm('edit_treatment_plans'), uploadPlanDocument.any(), async (req, res) => {
+app.post('/api/cases/:caseId/treatment-plans/:planId/document', ...requireCaseAccess('view_all_cases', 'caseId'), needPerm('edit_treatment_plans'), refuseKeptPlan, uploadPlanDocument.any(), async (req, res) => {
     if (!(await validateRequestFiles(req, res))) return;
     const planId = parseInt(req.params.planId, 10);
     const planRow = db.sqlite.prepare('SELECT * FROM treatment_plans WHERE id = ? AND case_id = ?').get(planId, req.caseRow.id);
@@ -4329,12 +4343,15 @@ function handleRejectPlan(req, res) {
 
     const notes = sanitizeText(String(req.body?.modification_notes || req.body?.notes || req.body?.reason || req.body?.comment || 'Modification requested by doctor.'));
     const revPlanStatus = { value: 'revision-requested', label: 'Revision Requested', color: 'warning' };
-    const revCaseStatus = { value: 'needs-revision', label: 'Needs Revision', color: 'warning' };
+    const revCaseStatus = { value: 'in-modification', label: CASE_STATUS_MAP['in-modification'], color: 'warning' };
+    if (planRow.status_value === 'revision-requested') return res.status(409).json({ success: false, message: 'A modification was already requested on this plan.' });
+    const round = modificationCount(caseId) + 1;
+    const mods = [{ id: round, index: round, content: notes, requested_by: req.user.name, created_at: { human_readable: formatClinicDateTime(), iso_date: new Date().toISOString() } }];
     const nowStr = formatClinicDateTime();
 
     const commentId = db.runTransaction(() => {
-        db.sqlite.prepare('UPDATE treatment_plans SET status_value = ?, status_json = ? WHERE id = ?').run('revision-requested', JSON.stringify(revPlanStatus), planId);
-        db.sqlite.prepare('UPDATE cases SET status_value = ?, status_json = ?, version = version + 1, updated_at = ? WHERE id = ?').run('needs-revision', JSON.stringify(revCaseStatus), nowStr, caseId);
+        db.sqlite.prepare('UPDATE treatment_plans SET status_value = ?, status_json = ?, modifications_json = ? WHERE id = ?').run('revision-requested', JSON.stringify(revPlanStatus), JSON.stringify(mods), planId);
+        db.sqlite.prepare('UPDATE cases SET status_value = ?, status_json = ?, version = version + 1, updated_at = ? WHERE id = ?').run(revCaseStatus.value, JSON.stringify(revCaseStatus), nowStr, caseId);
         const ins = db.sqlite.prepare(`
             INSERT INTO case_comments (case_id, user_id, user_name, user_role, user_pic, content, attachments_json, created_at)
             VALUES (?, ?, ?, ?, ?, ?, '[]', ?)
@@ -4342,8 +4359,8 @@ function handleRejectPlan(req, res) {
         return Number(ins.lastInsertRowid);
     });
 
-    notifyCase(req, caseId, 'case_lifecycle', 'Changes requested on the treatment plan');
-    db.insertAuditLog({ user: req.user, action: 'REJECT_TREATMENT_PLAN', resourceType: 'case', resourceId: caseId, details: `Requested revision on plan ${planId}`, ip: req.ip });
+    notifyCase(req, caseId, 'case_lifecycle', `Modification ${round} requested on the treatment plan`);
+    db.insertAuditLog({ user: req.user, action: 'REJECT_TREATMENT_PLAN', resourceType: 'case', resourceId: caseId, details: `Requested modification ${round} on plan ${planId}`, ip: req.ip });
     res.json({
         success: true,
         message: 'Modification requested for treatment plan.',

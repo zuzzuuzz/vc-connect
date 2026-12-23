@@ -132,7 +132,8 @@ async function api(method, urlPath, token, body = undefined, extraHeaders = {}) 
         assert.strictEqual((await api('POST', '/api/cases/1/treatment-plans/1/review', docA, { rating: 5, comment: 'Great occlusion' })).status, 200, 'Doctor can submit review');
         const rejRes = await api('PATCH', '/api/cases/1/treatment-plans/1/status', docA, { status: 'client-request-modifications', modification_notes: 'Adjust tooth 12' });
         assert.strictEqual(rejRes.status, 200, 'Doctor rejects plan via PATCH .../status');
-        assert.strictEqual(rejRes.json.case.status.value, 'needs-revision');
+        assert.strictEqual(rejRes.json.case.status.value, 'in-modification');
+        assert.strictEqual(rejRes.json.plan.modifications.length, 1, 'the request is counted as modification 1');
         const appRes = await api('PATCH', '/api/cases/1/treatment-plans/1/status', docA, { status: 'client-accepted-plan' });
         assert.strictEqual(appRes.status, 200, 'Doctor approves plan via PATCH .../status');
         assert.strictEqual(appRes.json.data.case.status.value, 'plan-approved');
