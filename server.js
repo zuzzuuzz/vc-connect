@@ -1995,6 +1995,53 @@ app.get('/api/users/:id', requirePermission('manage_users_roles'), (req, res) =>
     });
 });
 
+// Cases, sub clients and invoices all hang off a clinic record. A doctor login made without one gets a private
+// account named after the doctor, so a doctor who does not name a clinic can still work.
+function ensureDoctorAccount(userId) {
+    const u = db.sqlite.prepare("SELECT id, full_name, username, email, phone FROM users WHERE id = ? AND role_slug = 'client' AND client_id IS NULL").get(userId);
+    if (!u) return null;
+    const person = String(u.full_name || u.username).trim();
+    const name = /^dr\.?\s/i.test(person) ? person : `Dr. ${person}`;
+    const initials = person.replace(/^dr\.?\s+/i, '').split(/\s+/).map(w => w.replace(/[^A-Za-z]/g, '').charAt(0)).join('').toUpperCase().slice(0, 4);
+    const base = initials.length >= 2 ? initials : 'DR';
+    const taken = p => ['REF', 'RET'].includes(p) || db.sqlite.prepare('SELECT 1 FROM clients WHERE UPPER(case_id_prefix) = ?').get(p);
+    let prefix = base;
+    for (let n = 2; taken(prefix); n++) prefix = base + n;
+    const nowStr = formatClinicDateTime();
+    const email = String(u.email || '').startsWith(NO_EMAIL_PREFIX) ? '' : (u.email || '');
+    const addrs = [{ id: 1, title: 'Main Practice Address', address_line_1: '', city: 'Dubai', country: 'United Arab Emirates', phone: u.phone || '', is_default: true }];
+    let clientId = null;
+    db.runTransaction(() => {
+        clientId = Number(db.sqlite.prepare(`
+            INSERT INTO clients (name, company_title, company_name, email, phone, case_id_prefix, is_manufacturing_active, is_express_delivery_active, is_alphanumeric_case_id_active, is_sub_clients_allowed, last_case_number, country, login_uri, status_json, addresses_json, extra_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, 'YES', 'NO', 'YES', 'YES', 0, 'United Arab Emirates', ?, ?, ?, ?, ?, ?)
+        `).run(name, name, name, email, u.phone || '', prefix, prefix.toLowerCase(),
+            JSON.stringify({ label: 'Active', color: 'success', value: 'active' }), JSON.stringify(addrs),
+            JSON.stringify({ private_account: true }), nowStr, nowStr).lastInsertRowid);
+        db.sqlite.prepare('UPDATE users SET client_id = ? WHERE id = ?').run(clientId, u.id);
+    });
+    db.insertAuditLog({ user: null, action: 'CLIENT_CREATED', resourceType: 'client', resourceId: clientId, details: `Private account ${name} (${prefix}) made for doctor login ${u.username}`, ip: null });
+    return clientId;
+}
+// Doctor logins saved before this existed have no clinic; give each one its private account at start-up.
+for (const row of db.sqlite.prepare("SELECT id FROM users WHERE role_slug = 'client' AND client_id IS NULL").all()) ensureDoctorAccount(row.id);
+
+// When a doctor with a private account joins a real clinic, everything the private account owns goes along.
+// Issued invoices stay where they were billed, and case numbers keep their old prefix.
+function movePrivateAccount(fromClientId, toClientId) {
+    const from = db.sqlite.prepare('SELECT extra_json FROM clients WHERE id = ?').get(fromClientId);
+    let isPrivate = false;
+    try { isPrivate = JSON.parse(from?.extra_json || '{}').private_account === true; } catch (e) {}
+    if (!isPrivate) return 0;
+    const moved = db.sqlite.prepare('UPDATE cases SET client_id = ? WHERE client_id = ?').run(toClientId, fromClientId).changes;
+    db.sqlite.prepare('UPDATE case_attachments SET client_id = ? WHERE client_id = ?').run(toClientId, fromClientId);
+    db.sqlite.prepare('UPDATE step_files SET client_id = ? WHERE client_id = ?').run(toClientId, fromClientId);
+    db.sqlite.prepare('UPDATE sub_clients SET parent_client_id = ? WHERE parent_client_id = ?').run(toClientId, fromClientId);
+    db.sqlite.prepare('UPDATE users SET client_id = ? WHERE client_id = ?').run(toClientId, fromClientId);
+    db.sqlite.prepare('UPDATE clients SET status_json = ? WHERE id = ?').run(JSON.stringify({ label: 'inactive', value: 'inactive', color: 'secondary' }), fromClientId);
+    return Number(moved);
+}
+
 app.post('/api/users', requirePermission('manage_users_roles'), guardSuperAdmin, async (req, res) => {
     const body = req.body || {};
     const uStr = scalarStr(body.username, 100, '');
@@ -2055,6 +2102,7 @@ app.post('/api/users', requirePermission('manage_users_roles'), guardSuperAdmin,
             clientId, seeOnlyOwn, statusJson, hash, salt,
             JSON.stringify(userPerms), formatClinicDateTime()
         );
+        ensureDoctorAccount(Number(result.lastInsertRowid));
         const created = db.mapUserRow(db.sqlite.prepare('SELECT * FROM users WHERE id = ?').get(Number(result.lastInsertRowid)));
         db.insertAuditLog({ user: req.user, action: 'USER_CREATED', resourceType: 'user', resourceId: created.id, details: `Created user ${username} (${roleSlug})`, ip: req.ip });
         res.status(201).json({ success: true, message: 'User created successfully', data: serializeUser(created) });
@@ -2094,6 +2142,10 @@ app.put('/api/users/:id', requirePermission('manage_users_roles'), guardSuperAdm
     }
     const roleSlug = body.role_slug ? body.role_slug : existing.role_slug;
     const clientId = body.client_id !== undefined ? (body.client_id ? parseInt(body.client_id, 10) : null) : existing.client_id;
+    if (clientId !== existing.client_id && clientId !== null && !db.sqlite.prepare('SELECT id FROM clients WHERE id = ?').get(clientId)) {
+        return res.status(400).json({ success: false, message: 'Invalid client_id specified.', errors: { client_id: ['Invalid client_id specified.'] } });
+    }
+    let movedCases = 0;
     const seeOwn = body.see_only_own_uploads !== undefined ? (body.see_only_own_uploads ? 1 : 0) : existing.see_only_own_uploads;
     const nextIsSuperAdmin = roleSlug === 'super-admin' ? 1 : 0;
     const nextPermsJson = body.role_slug !== undefined
@@ -2110,10 +2162,12 @@ app.put('/api/users/:id', requirePermission('manage_users_roles'), guardSuperAdm
         if (emailChanged) {
             db.sqlite.prepare('DELETE FROM password_reset_tokens WHERE user_id = ?').run(userId);
         }
+        if (roleSlug === 'client' && existing.client_id && clientId && clientId !== existing.client_id) movedCases = movePrivateAccount(existing.client_id, clientId);
     });
+    ensureDoctorAccount(userId);
 
     const updated = db.mapUserRow(db.sqlite.prepare('SELECT * FROM users WHERE id = ?').get(userId));
-    db.insertAuditLog({ user: req.user, action: 'USER_UPDATED', resourceType: 'user', resourceId: userId, details: `Updated user ${userId}`, ip: req.ip });
+    db.insertAuditLog({ user: req.user, action: 'USER_UPDATED', resourceType: 'user', resourceId: userId, details: `Updated user ${userId}` + (clientId !== existing.client_id ? `, clinic ${existing.client_id || 'none'} to ${clientId || 'none'}, ${movedCases} cases moved` : ''), ip: req.ip });
     res.json({ success: true, message: 'User updated successfully', data: serializeUser(updated) });
 });
 
@@ -2143,6 +2197,7 @@ app.post('/api/users/:id/update-role', requirePermission('manage_users_roles'), 
     const matrixPerms = Object.entries(PERMISSION_MATRIX[newRole] || {}).filter(([, v]) => v !== 'N').map(([k]) => k);
     const nextPerms = Array.from(new Set([...(ROLE_DEFAULT_PERMS[newRole] || []), ...matrixPerms]));
     db.sqlite.prepare('UPDATE users SET role_slug = ?, is_super_admin = ?, permissions_json = ? WHERE id = ?').run(newRole, newRole === 'super-admin' ? 1 : 0, JSON.stringify(nextPerms), userId);
+    ensureDoctorAccount(userId);
     const updated = db.mapUserRow(db.sqlite.prepare('SELECT * FROM users WHERE id = ?').get(userId));
     db.insertAuditLog({ user: req.user, action: 'USER_ROLE_CHANGED', resourceType: 'user', resourceId: userId, details: `Changed user ${userId} role to ${newRole}`, ip: req.ip });
     res.json({ success: true, message: 'User role updated successfully', data: serializeUser(updated) });

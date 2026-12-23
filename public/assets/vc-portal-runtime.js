@@ -469,6 +469,55 @@
             if (why) fixToast(why);
         });
     }
+    // The Users page has no way to change a saved user; add "Edit User" to each row's menu.
+    function showEditUser(id) {
+        Promise.all([chatApi('/api/users/' + id), chatApi('/api/clients?per_page=500')]).then(function (r) {
+            if (!r[0].ok) return;
+            var u = r[0].body.data, clinics = (r[1].ok && r[1].body.data) || [];
+            var wrap = document.createElement('div'); wrap.className = 'vc-chat-rules vc-edit-user-box';
+            var box = document.createElement('form'); box.style.cssText = 'background:#fff;color:#222;border-radius:8px;padding:20px;width:420px;max-width:95vw'; wrap.appendChild(box);
+            var h = document.createElement('h5'); h.textContent = 'Edit user ' + u.username; box.appendChild(h);
+            function field(label, el) {
+                var l = document.createElement('label'); l.className = 'form-label d-block mt-2 mb-0'; l.textContent = label;
+                el.className = el.tagName === 'SELECT' ? 'form-select form-select-sm' : 'form-control form-control-sm'; el.autocomplete = 'off';
+                l.appendChild(el); box.appendChild(l); return el;
+            }
+            function text(label, value, type) { var i = document.createElement('input'); i.type = type || 'text'; i.value = value || ''; return field(label, i); }
+            var first = text('First name', u.first_name), last = text('Last name', u.last_name), email = text('Email', u.email, 'email'), phone = text('Phone', u.phone), clinic = null;
+            first.required = true;
+            if (u.role_slug === 'client') {
+                clinic = field('Clinic', document.createElement('select'));
+                clinics.forEach(function (c) { var o = document.createElement('option'); o.value = c.id; o.textContent = c.name + ' (' + c.case_id_prefix + ')'; o.selected = Number(c.id) === Number(u.client_id); clinic.appendChild(o); });
+                var hint = document.createElement('p'); hint.className = 'text-muted small mt-1 mb-0'; hint.textContent = "Moving a doctor from their own private account to a clinic moves their cases and sub clients there too. Case numbers keep their old prefix."; box.appendChild(hint);
+            }
+            var err = document.createElement('p'); err.className = 'text-danger small mt-2 mb-0'; err.setAttribute('role', 'alert'); box.appendChild(err);
+            var bar = document.createElement('div'); bar.className = 'mt-3 d-flex gap-2 justify-content-end'; box.appendChild(bar);
+            var cancel = document.createElement('button'); cancel.type = 'button'; cancel.className = 'btn btn-light btn-sm'; cancel.textContent = 'Cancel'; cancel.onclick = function () { wrap.remove(); }; bar.appendChild(cancel);
+            var save = document.createElement('button'); save.type = 'submit'; save.className = 'btn btn-primary btn-sm'; save.textContent = 'Save'; bar.appendChild(save);
+            box.onsubmit = function (e) {
+                e.preventDefault(); save.disabled = true; err.textContent = '';
+                var out = { first_name: first.value.trim(), last_name: last.value.trim(), email: email.value.trim(), phone: phone.value.trim() };
+                if (clinic && clinic.value) out.client_id = Number(clinic.value);
+                chatApi('/api/users/' + id, { method: 'PUT', json: out }).then(function (res) {
+                    if (res.ok) { location.reload(); return; } // the page keeps its own copy of the list
+                    save.disabled = false; err.textContent = (res.body && res.body.message) || 'The user could not be saved.';
+                });
+            };
+            document.body.appendChild(wrap); first.focus();
+        });
+    }
+    function editUserLinks() {
+        if (location.pathname !== '/users') return;
+        document.querySelectorAll('.page-content table tbody tr').forEach(function (row) {
+            var menu = row.querySelector('ul.dropdown-menu'), id = Number(row.cells[0] && row.cells[0].textContent);
+            if (!menu || !id || menu.querySelector('.vc-edit-user')) return;
+            var li = document.createElement('li'); li.setAttribute('role', 'presentation');
+            var b = document.createElement('button'); b.type = 'button'; b.className = 'dropdown-item text-secondary vc-edit-user'; b.setAttribute('role', 'menuitem');
+            b.innerHTML = '<i class="ri-edit-2-line me-2 text-info"></i>Edit User';
+            b.onclick = function () { showEditUser(Number(row.cells[0].textContent)); }; // read again: the table reuses rows when it re-sorts
+            li.appendChild(b); menu.insertBefore(li, menu.firstChild);
+        });
+    }
     function chatExtras() {
         if (onAuthPage()) { chatAccess = null; return; }
         // Saved logins belong on the sign-in page only: stop the browser filling them into "Add user" and similar forms.
@@ -476,6 +525,7 @@
         if (!chatAccess) { askChatAccess(); return; }
         trimDashboard();
         historyLink();
+        editUserLinks();
         // way in: an icon beside the notification bell
         var bell = document.getElementById('page-header-notifications-dropdown');
         if (bell && !document.querySelector('.vc-chat-link')) {

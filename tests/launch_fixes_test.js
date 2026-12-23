@@ -431,6 +431,23 @@ const login = async u => (await api('POST', '/api/auth/login', null, { username:
         assert(/no-cache/.test(dashFile.headers.get('cache-control') || ''), 'dashboard file is revalidated');
         assert((await dashFile.text()).includes('i==="planner"||i==="qa"?wl'), 'QC is given the working dashboard');
 
+        // A doctor login made without a clinic gets a private account, works at once, and takes its cases along to a real clinic.
+        const solo = (await api('POST', '/api/users', admin, { username: 'solo_doc', first_name: 'Sara', last_name: 'Khan', password: PASS, role: 'client' })).json.data;
+        const clinicOf = async id => (await api('GET', '/api/clients?per_page=500', admin)).json.data.find(c => c.id === id);
+        const own = await clinicOf(solo.client_id);
+        assert(own && own.name === 'Dr. Sara Khan' && own.case_id_prefix === 'SK', 'doctor without a clinic gets a private account: ' + JSON.stringify(own && [own.name, own.case_id_prefix]));
+        const soloT = await login('solo_doc');
+        const soloForm = new FormData();
+        for (const [k, v] of Object.entries({ patient_first_name: 'Omar', patient_last_name: 'Solo', patient_name: 'Omar Solo', patient_gender: 'Male', case_category: 'New Case', case_category_type: 'Aligners', is_draft_case: 'No' })) soloForm.append(k, v);
+        assert.strictEqual((await fetch(`${BASE}/api/cases/store-in-pipeline`, { method: 'POST', headers: { Authorization: `Bearer ${soloT}` }, body: soloForm })).status, 200, 'that doctor can create a case');
+        const soloCases = async () => (await api('GET', '/api/cases', soloT)).json.data;
+        assert(/^SK-/.test((await soloCases())[0].case_id), 'numbered with the private prefix');
+        assert.strictEqual((await api('PUT', `/api/users/${solo.id}`, admin, { client_id: 999999 })).status, 400, 'an unknown clinic is refused');
+        assert.strictEqual((await api('PUT', `/api/users/${solo.id}`, admin, { first_name: 'Sarah', client_id: 1 })).json.data.client_id, 1, 'the doctor is moved to a real clinic');
+        const movedCase = (await soloCases()).find(c => /^SK-/.test(c.case_id)); // the doctor now also sees the clinic's other cases
+        assert(movedCase && movedCase.client_id === 1, 'the case moved with the doctor and kept its number');
+        assert.strictEqual((await clinicOf(own.id)).status.value, 'inactive', 'the emptied private account is switched off');
+
         // Restore keeps users linked to their clinics.
         process.env.NODE_ENV = 'development';
         const db = require('../db').createDatabase(':memory:');
