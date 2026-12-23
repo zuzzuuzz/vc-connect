@@ -4077,7 +4077,14 @@ app.get('/api/cases/:caseId/treatment-plans/:planId/document', ...requireCaseAcc
     const c = req.caseRow;
     res.json({
         data: {
-            plan_document_data: plan.plan_document_data,
+            // The editor writes a chosen picture into "images"; without that object it drops the picture.
+            // A new document also starts with the picture pages switched on, so pictures added there reach the PDF
+            // without a visit to "PDF Config"; a saved document keeps whatever was chosen.
+            plan_document_data: {
+                ...(plan.plan_document_data || {}),
+                images: plan.plan_document_data?.images || {},
+                ...(plan.plan_document_data?.pdf_pages || plan.plan_document_data?.pdf_page_count ? {} : { pdf_pages: { include_smile_summary: true, include_ipr_summary: true } })
+            },
             ipr_chart_file_url: plan.ipr_chart_file_url,
             case_meta: {
                 patient_name: c.patient_name,
@@ -6116,7 +6123,10 @@ app.get(['/uploads/:filename', '/storage/uploads/:filename'], (req, res) => {
 
     db.insertAuditLog({ user: req.user, action: 'DOWNLOAD_FILE', resourceType: 'case', resourceId: ownership ? ownership.case_id : null, details: `Downloaded ${safeName}`, ip: req.ip });
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    const shownName = (db.sqlite.prepare('SELECT original_name FROM case_attachments WHERE disk_filename = ?').get(safeName)?.original_name || safeName).replace(/[^\w. ()-]/g, '_');
+    // Shown under a readable name: the uploaded name, "IPR-Chart-<case>.pdf" for a generated chart, else the stored name without its number prefix.
+    const chartCase = db.sqlite.prepare('SELECT c.case_id FROM treatment_plans tp JOIN cases c ON c.id = tp.case_id WHERE tp.ipr_chart_file_url = ?').get(`/uploads/${safeName}`)?.case_id;
+    const shownName = (db.sqlite.prepare('SELECT original_name FROM case_attachments WHERE disk_filename = ?').get(safeName)?.original_name
+        || (chartCase && /-plan-document-\d+\.pdf$/.test(safeName) ? `IPR-Chart-${chartCase}.pdf` : safeName.replace(/^\d{13}-[0-9a-f]{32}-/, ''))).replace(/[^\w. ()-]/g, '_');
     res.setHeader('Content-Disposition', `${/\.(pdf|png|jpe?g|gif|webp)$/i.test(safeName) ? 'inline' : 'attachment'}; filename="${shownName}"`);
     return sendProtectedFile(res, safeName, { asDownload: false });
 });

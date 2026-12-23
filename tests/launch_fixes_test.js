@@ -366,6 +366,21 @@ const login = async u => (await api('POST', '/api/auth/login', null, { username:
         assert.ok(hist.json.data.some(a => a.user_name), 'history rows carry the person\'s name');
         assert.strictEqual((await api('GET', '/api/audit-logs?q=no-such-thing-xyz', admin)).json.total, 0, 'history search narrows to nothing for an unknown word');
 
+        // Plan document: a new one can take pictures, its pictures can be read back, and the chart PDF has a readable name.
+        const picPlan = (await api('POST', '/api/cases/2/treatment-plans', admin, { title: 'Pictures', simulation_link: 'https://viewer.example.com/?a=1' })).json.data;
+        const freshDoc = (await api('GET', `/api/cases/2/treatment-plans/${picPlan.id}/document`, admin)).json.data.plan_document_data;
+        assert.ok(freshDoc.images && typeof freshDoc.images === 'object' && freshDoc.pdf_pages.include_smile_summary === true, 'a new plan document has a place for pictures and its picture pages switched on');
+        const picForm = new FormData();
+        picForm.append('plan_document_data', JSON.stringify({ images: {}, pdf_pages: { include_smile_summary: false } }));
+        picForm.append('initial_bite', new Blob([Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64')], { type: 'image/png' }), 'bite.png');
+        picForm.append('ipr_chart_pdf', new Blob([Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n')], { type: 'application/pdf' }), 'plan-document-9.pdf');
+        const picSave = await (await fetch(`${BASE}/api/cases/2/treatment-plans/${picPlan.id}/document`, { method: 'POST', headers: { Authorization: `Bearer ${admin}` }, body: picForm })).json();
+        const picUrl = picSave.data.plan_document_data.images.initial_bite;
+        assert.strictEqual((await fetch(`${BASE}/storage${picUrl}`, { headers: { Authorization: `Bearer ${admin}` } })).status, 200, 'a picture saved in the plan document can be opened again');
+        const chartHead = (await fetch(`${BASE}${picSave.data.ipr_chart_file_url}`, { headers: { Authorization: `Bearer ${admin}` } })).headers.get('content-disposition');
+        assert.ok(/^inline; filename="IPR-Chart-[\w-]+\.pdf"$/.test(chartHead), 'the generated chart has a readable name: ' + chartHead);
+        assert.strictEqual((await api('GET', `/api/cases/2/treatment-plans/${picPlan.id}/document`, admin)).json.data.plan_document_data.pdf_pages.include_smile_summary, false, 'a saved page choice is kept');
+
         // A case the office creates for a clinic still reaches that clinic's doctor.
         const officeForm = new FormData();
         for (const [k, v] of Object.entries({ patient_first_name: 'Office', patient_last_name: 'Made', patient_name: 'Office Made', patient_gender: 'Male', case_category: 'New Case', case_category_type: 'Aligners', client_id: '1', is_draft_case: 'No' })) officeForm.append(k, v);

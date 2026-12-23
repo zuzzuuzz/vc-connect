@@ -1763,8 +1763,8 @@ function createDatabase(customPath = null, options = {}) {
         const plan = sqlite.prepare(`
             SELECT tp.case_id, c.client_id, c.uploader_id
             FROM treatment_plans tp JOIN cases c ON c.id = tp.case_id
-            WHERE tp.ipr_chart_file_url = ? OR tp.container_file_url = ? OR tp.zip_file_url = ?
-        `).get(exactUrl, exactUrl, exactUrl);
+            WHERE tp.ipr_chart_file_url = ? OR tp.container_file_url = ? OR tp.zip_file_url = ? OR instr(tp.plan_document_json, ?) > 0
+        `).get(exactUrl, exactUrl, exactUrl, exactUrl); // the last one: pictures placed in the plan document
         if (plan) return { ...plan, source: 'treatment_plan' };
         return null;
     }
@@ -1777,8 +1777,8 @@ function createDatabase(customPath = null, options = {}) {
         const exactUrl = `/uploads/${diskFilename}`;
         const plan = sqlite.prepare(`
             SELECT 1 FROM treatment_plans
-            WHERE case_id = ? AND (ipr_chart_file_url = ? OR container_file_url = ? OR zip_file_url = ?)
-        `).get(caseId, exactUrl, exactUrl, exactUrl);
+            WHERE case_id = ? AND (ipr_chart_file_url = ? OR container_file_url = ? OR zip_file_url = ? OR instr(plan_document_json, ?) > 0)
+        `).get(caseId, exactUrl, exactUrl, exactUrl, exactUrl);
         return Boolean(plan);
     }
 
