@@ -1731,20 +1731,26 @@ function createDatabase(customPath = null, options = {}) {
         }
     }
 
-    function queryAuditLogs({ action = null, username = null, limit = 100, offset = 0 } = {}) {
+    function queryAuditLogs({ action = null, username = null, search = null, limit = 100, offset = 0 } = {}) {
         const where = [];
         const params = [];
         if (action) {
-            where.push('LOWER(action) = LOWER(?)');
+            where.push('LOWER(a.action) = LOWER(?)');
             params.push(action);
         }
         if (username) {
-            where.push('LOWER(username) = LOWER(?)');
+            where.push('LOWER(a.username) = LOWER(?)');
             params.push(username);
         }
+        if (search) {
+            // Actions are stored as CASE_STATUS_CHANGED, so "status changed" has to find them too.
+            where.push('(a.username LIKE ? OR u.name LIKE ? OR a.details LIKE ? OR a.action LIKE ?)');
+            params.push(`%${search}%`, `%${search}%`, `%${search}%`, `%${search.trim().replace(/\s+/g, '_')}%`);
+        }
+        const from = 'FROM audit_logs a LEFT JOIN users u ON u.id = a.user_id';
         const whereSql = where.length ? 'WHERE ' + where.join(' AND ') : '';
-        const total = sqlite.prepare(`SELECT COUNT(*) AS cnt FROM audit_logs ${whereSql}`).get(...params).cnt;
-        const rows = sqlite.prepare(`SELECT * FROM audit_logs ${whereSql} ORDER BY id DESC LIMIT ? OFFSET ?`).all(...params, limit, offset).map(plain);
+        const total = sqlite.prepare(`SELECT COUNT(*) AS cnt ${from} ${whereSql}`).get(...params).cnt;
+        const rows = sqlite.prepare(`SELECT a.*, u.name AS user_name ${from} ${whereSql} ORDER BY a.id DESC LIMIT ? OFFSET ?`).all(...params, limit, offset).map(plain);
         return { total, rows };
     }
 

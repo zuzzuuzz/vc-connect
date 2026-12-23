@@ -360,6 +360,19 @@ const login = async u => (await api('POST', '/api/auth/login', null, { username:
         const pdfHead = (await fetch(BASE + staffFile, { headers: { Authorization: `Bearer ${admin}` } })).headers.get('content-disposition');
         assert(/^inline; filename="staff-note\.pdf"$/.test(pdfHead), 'a PDF opens in the browser under its own name: ' + pdfHead);
 
+        // History for the super admin: who did what and when, searchable, with the person's name.
+        const hist = await api('GET', '/api/audit-logs?per_page=100&q=status%20changed', admin);
+        assert.ok(hist.status === 200 && hist.json.data.length > 0 && hist.json.data.every(a => a.action === 'CASE_STATUS_CHANGED' && a.timestamp), 'history search finds status changes');
+        assert.ok(hist.json.data.some(a => a.user_name), 'history rows carry the person\'s name');
+        assert.strictEqual((await api('GET', '/api/audit-logs?q=no-such-thing-xyz', admin)).json.total, 0, 'history search narrows to nothing for an unknown word');
+
+        // A case the office creates for a clinic still reaches that clinic's doctor.
+        const officeForm = new FormData();
+        for (const [k, v] of Object.entries({ patient_first_name: 'Office', patient_last_name: 'Made', patient_name: 'Office Made', patient_gender: 'Male', case_category: 'New Case', case_category_type: 'Aligners', client_id: '1', is_draft_case: 'No' })) officeForm.append(k, v);
+        const officeCase = await (await fetch(`${BASE}/api/cases/store-in-pipeline`, { method: 'POST', headers: { Authorization: `Bearer ${admin}` }, body: officeForm })).json();
+        const docNotes = (await api('GET', '/api/notifications?per_page=100', doc)).json.data.filter(n => n.action_destination === `/cases/${officeCase.data.id}/view`);
+        assert.strictEqual(docNotes.length, 1, 'the clinic doctor is told about a case the office created for the clinic');
+
         // A plan document holds one image per slot, so its save takes more than the usual 10 files.
         const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
         const docForm = new FormData();

@@ -2950,7 +2950,7 @@ function notifyCase(req, caseId, category, title, { staffOnly = false } = {}) {
         const staff = db.sqlite.prepare("SELECT * FROM users WHERE status_value = 'active' AND role_slug IN ('super-admin', 'admin', 'case-coordinator', 'planner', 'qa', 'post-processing')").all()
             .filter(u => !closedOut.includes(u.role_slug) && (['super-admin', 'admin', 'case-coordinator'].includes(u.role_slug) || canAccessCase(db.mapUserRow(u), c)))
             .map(u => u.id);
-        const clinic = staffOnly ? [] : db.sqlite.prepare("SELECT id FROM users WHERE id IN (?, ?, ?) AND role_slug IN ('client', 'sub-client')").all(c.doctor_id, c.created_by, c.uploader_id).map(u => u.id);
+        const clinic = staffOnly ? [] : db.sqlite.prepare("SELECT id FROM users WHERE status_value = 'active' AND ((id IN (?, ?, ?) AND role_slug IN ('client', 'sub-client')) OR (role_slug = 'client' AND client_id = ?))").all(c.doctor_id, c.created_by, c.uploader_id, c.client_id).map(u => u.id); // the clinic's own logins hear too: a case the office made for a clinic has no clinic uploader
         notifyUsers([...staff, ...clinic].filter(id => Number(id) !== Number(req.user.id)), category, title, `Case ${c.case_id} · ${c.patient_name}`, `/cases/${c.id}/view`);
     } catch (e) {
         console.error('Notification failed:', e?.message || e); // never fail the action because of a notification
@@ -5871,6 +5871,7 @@ app.get('/api/audit-logs', requirePermission('view_audit_log', 'Forbidden: Audit
     const { total, rows } = db.queryAuditLogs({
         action: req.query.action ? String(req.query.action) : null,
         username: req.query.username ? String(req.query.username) : null,
+        search: req.query.q ? String(req.query.q).slice(0, 80) : null,
         limit: perPage,
         offset
     });

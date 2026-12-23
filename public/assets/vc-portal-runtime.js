@@ -285,6 +285,8 @@
         '.vc-no-apidocs li.nav-item:has([data-key="t-api-documentation"]){display:none!important}' + // API docs are for admins
         '.ribbon-content>ul.list-group-horizontal-md{flex-wrap:wrap}' + // permission page: long groups wrap instead of running off the screen
         '.acitivity-timeline *{font-family:var(--vz-font-family-primary)!important}' + // activity history in the plain text font, not the heading serif
+        '.vc-history>div{width:1100px;font-family:var(--vz-font-family-primary)}.vc-history *{font-family:var(--vz-font-family-primary)!important}' + // plain text font, not the heading font
+        '.vc-history table{width:100%;border-collapse:collapse}.vc-chat-rules.vc-history td,.vc-chat-rules.vc-history th{padding:6px 10px;font-size:13px;text-align:left;border:0;border-bottom:1px solid #e5e5e5;vertical-align:top;font-weight:400}.vc-chat-rules.vc-history th{position:sticky;top:0;background:#f5f5f5;font-weight:600}.vc-chat-rules.vc-history td:first-child{white-space:nowrap;font-weight:400}' +
         '.vc-chat-rules{position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:2000;display:flex;align-items:center;justify-content:center}' +
         '.vc-chat-rules>div{background:#fff;color:#222;border-radius:8px;padding:20px;max-width:95vw;max-height:90vh;overflow:auto}' +
         '.vc-chat-rules td,.vc-chat-rules th{padding:4px 8px;font-size:12px;text-align:center;border:1px solid #ddd}.vc-chat-rules th:first-child,.vc-chat-rules td:first-child{text-align:left;font-weight:600}';
@@ -381,6 +383,46 @@
         planner: { title: 'My Planning', 'newly-created': 'New Cases', 'in-planning': 'In Planning', 'in-modification': 'Changes Requested' },
         qa: { title: 'Quality Check', 'newly-created': 'Waiting For QC', 'in-planning': 'Cleared, Preparing Plan', 'in-modification': null }
     };
+    // History: every recorded action of every login (the super admin's own included), newest first. Super admin only; the server refuses others.
+    function showHistory() {
+        var wrap = document.createElement('div'); wrap.className = 'vc-chat-rules vc-history';
+        var box = document.createElement('div'); wrap.appendChild(box);
+        var top = document.createElement('div'); top.className = 'd-flex gap-2 align-items-center mb-3'; box.appendChild(top);
+        var h = document.createElement('h5'); h.className = 'm-0 flex-grow-1'; h.textContent = 'History'; top.appendChild(h);
+        var q = document.createElement('input'); q.type = 'search'; q.className = 'form-control form-control-sm'; q.style.maxWidth = '280px'; q.placeholder = 'Search a person, action or case'; q.setAttribute('aria-label', 'Search history'); q.autocomplete = 'off'; top.appendChild(q);
+        var close = document.createElement('button'); close.className = 'btn btn-light btn-sm'; close.textContent = 'Close'; close.onclick = function () { wrap.remove(); }; top.appendChild(close);
+        var table = document.createElement('table'); box.appendChild(table);
+        var note = document.createElement('p'); note.className = 'text-muted mt-3 mb-2'; box.appendChild(note);
+        var more = document.createElement('button'); more.className = 'btn btn-soft-primary btn-sm'; more.textContent = 'Show older'; box.appendChild(more);
+        var page = 0, shown = 0;
+        function words(s) { s = String(s || '').replace(/[_-]+/g, ' ').toLowerCase(); return s.charAt(0).toUpperCase() + s.slice(1); }
+        function load(reset) {
+            if (reset) { page = 0; shown = 0; table.textContent = ''; var head = table.insertRow(); ['Date and time', 'Who', 'Role', 'What happened', 'Details'].forEach(function (t) { head.appendChild(document.createElement('th')).textContent = t; }); }
+            page++;
+            chatApi('/api/audit-logs?per_page=100&page=' + page + '&q=' + encodeURIComponent(q.value.trim())).then(function (r) {
+                if (!r.ok) { note.textContent = 'History could not be loaded.'; more.style.display = 'none'; return; }
+                r.body.data.forEach(function (a) {
+                    var row = table.insertRow();
+                    [new Date(a.timestamp).toLocaleString(), a.user_name ? a.user_name + ' (' + a.username + ')' : (a.username || 'Not signed in'), words(a.role), words(a.action), a.details || ''].forEach(function (t) { row.insertCell().textContent = t; });
+                });
+                shown += r.body.data.length;
+                note.textContent = 'Showing ' + shown + ' of ' + r.body.total + ' entries, newest first.';
+                more.style.display = shown < r.body.total ? '' : 'none';
+            });
+        }
+        more.onclick = function () { load(false); };
+        var typing; q.oninput = function () { clearTimeout(typing); typing = setTimeout(function () { load(true); }, 350); };
+        document.body.appendChild(wrap); load(true);
+    }
+    function historyLink() {
+        var users = document.querySelector('#navbar-nav a[href="/users"]');
+        if (!users || chatAccess.role !== 'super-admin' || document.querySelector('.vc-history-link')) return;
+        var li = document.createElement('li'); li.className = 'nav-item';
+        var a = document.createElement('a'); a.href = '#'; a.className = 'nav-link menu-link vc-history-link';
+        a.innerHTML = '<i class="ri-history-line"></i><span>History</span>';
+        a.onclick = function (e) { e.preventDefault(); showHistory(); };
+        li.appendChild(a); users.parentNode.parentNode.insertBefore(li, users.parentNode.nextSibling);
+    }
     function trimDashboard() {
         var words = chatAccess && DASH_WORDS[chatAccess.role];
         if (!words || !/^\/(dashboard)?$/.test(location.pathname)) return;
@@ -433,6 +475,7 @@
         document.querySelectorAll('input:not([autocomplete])').forEach(function (el) { el.setAttribute('autocomplete', el.type === 'password' ? 'new-password' : 'off'); });
         if (!chatAccess) { askChatAccess(); return; }
         trimDashboard();
+        historyLink();
         // way in: an icon beside the notification bell
         var bell = document.getElementById('page-header-notifications-dropdown');
         if (bell && !document.querySelector('.vc-chat-link')) {
