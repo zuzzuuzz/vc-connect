@@ -283,6 +283,7 @@
     chatCss.textContent = '.message-box-drop{display:none!important}' + // Reply / Forward / Copy / Delete have no code behind them
         '.vc-no-chat .vc-chat-link,.vc-no-discussion .case-discussion-col{display:none!important}' + // roles without chat or case discussion (the server refuses both)
         '.vc-no-apidocs li.nav-item:has([data-key="t-api-documentation"]){display:none!important}' + // API docs are for admins
+        '.vc-lab li.nav-item:has([data-key="t-vendors"]){display:none!important}' + // the list of labs is the office's page; a lab only found it empty
         '.ribbon-content>ul.list-group-horizontal-md{flex-wrap:wrap}' + // permission page: long groups wrap instead of running off the screen
         '.acitivity-timeline *{font-family:var(--vz-font-family-primary)!important}' + // activity history in the plain text font, not the heading serif
         '.vc-history>div{width:1100px;font-family:var(--vz-font-family-primary)}.vc-history *{font-family:var(--vz-font-family-primary)!important}' + // plain text font, not the heading font
@@ -313,6 +314,7 @@
             document.documentElement.classList.toggle('vc-no-chat', !chatAccess || !chatAccess.enabled);
             document.documentElement.classList.toggle('vc-no-discussion', Boolean(chatAccess && chatAccess.hide_discussion));
             document.documentElement.classList.toggle('vc-no-apidocs', !chatAccess || !chatAccess.api_docs);
+            document.documentElement.classList.toggle('vc-lab', Boolean(chatAccess && chatAccess.role === 'vendor'));
             if (chatAccess) chatExtras(); // the page may already be fully drawn, so do not wait for its next change
         }).catch(function () { chatAsking = false; });
     }
@@ -562,6 +564,7 @@
             showChatUnread();
         }
         if (location.pathname === '/api-documentation' && !chatAccess.api_docs) { goTo('/dashboard'); return; }
+        if (location.pathname === '/vendors' && chatAccess.role === 'vendor') { goTo('/cases'); return; }
         // Roles the app has no dashboard for land on an empty "contact an administrator" page; send them to their cases instead.
         var home = document.querySelector('a[href="/cases"]') ? '/cases' : (document.querySelector('a[href="/invoices"]') ? '/invoices' : null); // accounts has no cases
         if ((location.pathname === '/' || location.pathname === '/dashboard') && home) {

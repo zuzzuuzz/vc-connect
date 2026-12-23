@@ -2903,8 +2903,11 @@ app.get('/api/cases/:id', ...requireCaseAccess('view_all_cases'), (req, res) => 
         delivery_duration: '4-6 Days'
     };
     const rawBatches = Array.isArray(c.shipment_batches) ? c.shipment_batches : [];
+    // The production timeline is drawn from the newest batch, so that batch follows the case's own production step.
+    const caseStep = MANUFACTURING_STEPS.includes(c.status?.value) ? c.status
+        : c.status?.value === 'completed' ? { value: 'package-delivered', label: 'Package Delivered', color: 'primary' } : null;
     let normalizedBatches = rawBatches.map((b, idx) => {
-        const stObj = (b.status && typeof b.status === 'object')
+        const stObj = (idx === rawBatches.length - 1 && caseStep) ? caseStep : (b.status && typeof b.status === 'object')
             ? b.status
             : { value: b.status === 'dispatched' ? 'in-manufacturing' : String(b.status || 'in-manufacturing'), label: b.status === 'dispatched' ? 'In Manufacturing' : String(b.status || 'In Manufacturing'), color: 'primary' };
         return {
@@ -3296,6 +3299,11 @@ app.patch('/api/cases/:id/status', requireAuth, loadCaseParam('id'), (req, res) 
         ].filter(Boolean);
         if (missing.length) return res.status(409).json({ success: false, message: `Add ${missing.join(' and ')} before sending the case to the doctor.` });
     }
+    // "Step Files Ready" and the production steps after it tell the doctor and the lab the files are there, so they must be.
+    if (['plan-step-files-ready', 'start-manufacturing', ...MANUFACTURING_STEPS].includes(val) && !['super-admin', 'admin', 'vendor'].includes(role)
+        && !db.sqlite.prepare('SELECT 1 FROM step_files WHERE case_id = ?').get(req.caseRow.id)) {
+        return res.status(409).json({ success: false, message: `Upload the step files before changing the case to ${CASE_STATUS_MAP[val] || val}.` });
+    }
     const statusObj = {
         value: val,
         label: CASE_STATUS_MAP[val] || val.split('-').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' '),
@@ -3631,6 +3639,8 @@ app.post('/api/cases/:id/shipment-batches/start-next', requireAuth, loadCasePara
 });
 
 app.post('/api/cases/:id/shipment-batches/notify-next', ...requireCaseAccess('view_all_cases'), (req, res) => {
+    notifyCase(req, req.caseRow.id, 'case_lifecycle', 'The next aligner batch is ready to go into production');
+    db.insertAuditLog({ user: req.user, action: 'NOTIFY_NEXT_BATCH', resourceType: 'case', resourceId: req.caseRow.id, details: 'Notified the doctor about the next batch', ip: req.ip });
     res.json({ success: true, message: 'Doctor notified regarding next batch.' });
 });
 
@@ -5459,6 +5469,12 @@ app.get('/api/vendors/manufacturing-filter-options', requireAuth, (req, res) => 
     if (role === 'none' || role === 'accounts') return res.status(403).json({ success: false, message: 'Forbidden.' });
     const rows = db.sqlite.prepare('SELECT * FROM vendors ORDER BY id ASC').all().map(v => ({ id: v.id, name: v.name, services: db.parseJson(v.services_json, []) }));
     res.json({ data: { vendors: rows, filter_options: { input_types: ['Text', 'Number', 'File', 'Date', 'Dropdown'], selection_types: ['Single', 'Multiple', 'Toggle'] } } });
+});
+
+app.get('/api/vendors/:id/services/as-filter-options', requireAuth, (req, res) => {
+    if (!['super-admin', 'admin', 'vendor'].includes(getUserRole(req.user))) return res.status(403).json({ success: false, message: 'Forbidden.' });
+    const v = db.sqlite.prepare('SELECT services_json FROM vendors WHERE id = ?').get(parseInt(req.params.id, 10));
+    res.json({ data: db.parseJson(v?.services_json, []).map(s => ({ id: s.id, label: s.name || s.title || String(s.id) })) });
 });
 
 app.get('/api/vendors/:id', requireAuth, (req, res) => {

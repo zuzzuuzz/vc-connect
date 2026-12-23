@@ -41,6 +41,8 @@ const login = async u => (await api('POST', '/api/auth/login', null, { username:
         const ship = await api('PATCH', '/api/cases/1/status', lab, { status: 'ready-to-ship' });
         assert.strictEqual(ship.status, 200, `lab ready-to-ship: ${ship.text}`);
         assert.strictEqual((await api('GET', '/api/cases/1', lab)).status, 200, 'lab keeps the case after ready-to-ship');
+        assert.strictEqual((await api('GET', '/api/cases/1', lab)).json.data.shipment_batches.at(-1).status.value, 'ready-to-ship', "the lab's timeline (newest batch) follows the case's production step");
+        assert.strictEqual((await api('GET', '/api/vendors/1/services/as-filter-options', lab)).status, 200, "the lab's case page gets its services list");
         // ...but cannot push a case that never reached approval into shipping.
         assert.strictEqual((await api('PATCH', '/api/cases/2/status', admin, { status: 'in-planning' })).status, 200);
         assert.notStrictEqual((await api('PATCH', '/api/cases/2/status', lab, { status: 'ready-to-ship' })).status, 200, 'lab blocked before approval');
@@ -218,6 +220,9 @@ const login = async u => (await api('POST', '/api/auth/login', null, { username:
         assert(await opens(plannerT) === 403 && await opens(qcT) === 403, 'an approved case is with neither planner nor QC');
         // Post-processing: step files, then manufacturing through to delivery.
         assert.strictEqual(await opens(ppT), 200, 'post-processing gets the case on approval');
+        const noFiles = await api('PATCH', '/api/cases/3/status', ppT, { status: 'plan-step-files-ready' });
+        assert.ok(noFiles.status === 409 && /Upload the step files/.test(noFiles.json.message), 'post-processing cannot mark Step Files Ready before uploading step files');
+        assert.strictEqual(await setStatus(ppT, 'in-manufacturing'), 409, 'nor jump ahead into production without them');
         const rarForm = new FormData();
         rarForm.append('zip_file', new Blob([Buffer.concat([Buffer.from('526172211a0700', 'hex'), Buffer.alloc(32)])]), 'steps.rar');
         assert.strictEqual((await fetch(`${BASE}/api/cases/3/step-files`, { method: 'POST', headers: { Authorization: `Bearer ${ppT}` }, body: rarForm })).status, 200, '.rar step file accepted');
@@ -254,6 +259,8 @@ const login = async u => (await api('POST', '/api/auth/login', null, { username:
         assert.strictEqual((await api('GET', '/api/cases/' + notReady.id, ppT)).status, 403, 'post-processing cannot open an earlier case');
         assert.strictEqual(await setStatus(ppT, 'in-manufacturing'), 200, 'post-processing starts production');
         assert.strictEqual(await opens(ppT), 200, 'and keeps the case while it is in production');
+        assert.strictEqual((await api('POST', '/api/cases/3/shipment-batches/notify-next', admin)).status, 200);
+        assert.strictEqual(await told(doc, /next aligner batch/), 1, 'Notify Next Batch really tells the doctor');
         assert.strictEqual(await setStatus(ppT, 'ready-to-ship'), 200, 'post-processing runs the later production steps too');
         const acts = (await api('GET', '/api/cases/3/activities', ppT)).json.data;
         assert(acts.some(x => x.description === 'Changed status to Ready to Ship') && acts.every(x => /^\d{4}-\d\d-\d\d \d\d:\d\d$/.test(x.created_at.human_readable)), 'activities show status names and plain times');
