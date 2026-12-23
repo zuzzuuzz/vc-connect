@@ -518,6 +518,28 @@
             li.appendChild(b); menu.insertBefore(li, menu.firstChild);
         });
     }
+    // The Clients page shows a clinic's manufacturing switch but offers no way to change it; add one beside "Allow Subclients".
+    function manufacturingLinks() {
+        if (location.pathname !== '/clients' || !chatAccess || chatAccess.role !== 'super-admin') return;
+        var col = -1;
+        document.querySelectorAll('.page-content table thead th').forEach(function (th, i) { if (/^Manufacturing/i.test(th.textContent.trim())) col = i; });
+        if (col < 0) return;
+        document.querySelectorAll('.page-content table tbody tr').forEach(function (row) {
+            var menu = row.querySelector('ul.dropdown-menu'), id = Number(row.cells[0] && row.cells[0].textContent);
+            if (!menu || !id || !row.cells[col]) return;
+            var label = (/enabled/i.test(row.cells[col].textContent) ? 'Disable' : 'Enable') + ' Manufacturing';
+            var b = menu.querySelector('.vc-mfg-toggle');
+            if (!b) {
+                var li = document.createElement('li'); li.setAttribute('role', 'presentation');
+                b = document.createElement('button'); b.type = 'button'; b.className = 'dropdown-item text-secondary vc-mfg-toggle'; b.setAttribute('role', 'menuitem');
+                b.onclick = function () { // read the id again: the table reuses rows when it re-sorts
+                    chatApi('/api/clients/' + Number(row.cells[0].textContent) + '/toggle-manufacturing', { method: 'PATCH' }).then(function (r) { if (r.ok) location.reload(); else alert((r.body && r.body.message) || 'Manufacturing could not be changed.'); });
+                };
+                li.appendChild(b); menu.insertBefore(li, menu.lastElementChild);
+            }
+            if (b.textContent !== label) b.textContent = label;
+        });
+    }
     function chatExtras() {
         if (onAuthPage()) { chatAccess = null; return; }
         // Saved logins belong on the sign-in page only: stop the browser filling them into "Add user" and similar forms.
@@ -526,6 +548,7 @@
         trimDashboard();
         historyLink();
         editUserLinks();
+        manufacturingLinks();
         // way in: an icon beside the notification bell
         var bell = document.getElementById('page-header-notifications-dropdown');
         if (bell && !document.querySelector('.vc-chat-link')) {

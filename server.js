@@ -4821,6 +4821,17 @@ app.patch('/api/clients/:id/update-status', requirePermission('manage_users_role
     res.json({ success: true, message: 'Client status updated' });
 });
 
+app.patch('/api/clients/:id/toggle-manufacturing', requirePermission('manage_users_roles'), (req, res) => {
+    if (!req.user.is_super_admin) return res.status(403).json({ success: false, message: 'Forbidden: Only the super admin can change clinic permissions.' });
+    const clientId = parseInt(req.params.id, 10);
+    const row = db.sqlite.prepare('SELECT name, is_manufacturing_active FROM clients WHERE id = ?').get(clientId);
+    if (!row) return res.status(404).json({ success: false, message: 'Client not found' });
+    const nextVal = row.is_manufacturing_active === 'YES' ? 'NO' : 'YES';
+    db.sqlite.prepare('UPDATE clients SET is_manufacturing_active = ?, updated_at = ? WHERE id = ?').run(nextVal, formatClinicDateTime(), clientId);
+    db.insertAuditLog({ user: req.user, action: 'CLIENT_UPDATED', resourceType: 'client', resourceId: clientId, details: `Manufacturing ${nextVal === 'YES' ? 'enabled' : 'disabled'} for ${row.name}`, ip: req.ip });
+    res.json({ success: true, message: 'Manufacturing permission updated', is_manufacturing_active: nextVal });
+});
+
 app.patch('/api/clients/:id/toggle-sub-client-feature', requirePermission('manage_users_roles'), (req, res) => {
     if (!req.user.is_super_admin) return res.status(403).json({ success: false, message: 'Forbidden: Only the super admin can change clinic permissions.' });
     const clientId = parseInt(req.params.id, 10);

@@ -470,6 +470,12 @@ const login = async u => (await api('POST', '/api/auth/login', null, { username:
         const linkOnly = await api('POST', '/api/cases/1/step-files', admin, { v_tratransfer_link: 'https://we.tl/t-example' });
         assert(linkOnly.status === 200 && linkOnly.json.data.zip_file_url === null, 'a download link alone is saved as a step file');
 
+        // The super admin switches a clinic's manufacturing on and off; nobody else can.
+        const mfg = async t => api('PATCH', '/api/clients/1/toggle-manufacturing', t);
+        const first = (await mfg(admin)).json.is_manufacturing_active, second = (await mfg(admin)).json.is_manufacturing_active;
+        assert(['YES', 'NO'].includes(first) && second !== first, 'manufacturing flips each time: ' + first + ' then ' + second);
+        assert.strictEqual((await mfg(coordT)).status, 403, 'a coordinator cannot change it');
+
         // Restore keeps users linked to their clinics.
         process.env.NODE_ENV = 'development';
         const db = require('../db').createDatabase(':memory:');
